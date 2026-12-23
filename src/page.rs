@@ -149,48 +149,85 @@ impl Drop for Scroller {
     }
 }
 
-struct Page<'a> {
-    camera: Camera,
-    crop: PixelRect,
-    stop: &'a AtomicBool,
-    /// Give the page more time to load.
-    slow: bool,
+/// The page as the capture sees it. Separate from the loop, so that the loop can be tested with
+/// pages that only exist in memory.
+trait View {
+    fn take(&mut self) -> Result<Frame, CaptureError>;
+    /// Scrolls by `points`; positive is towards the top. `aim` is one of [`AIMS`] places to do so.
+    fn scroll(&mut self, aim: usize, points: i32);
+    /// Whether it is still safe to scroll, or what the user did to the page.
+    fn check(&self, aim: usize) -> Result<(), &'static str>;
+    /// Whether the user is about to press Stop and must not lose the pointer.
+    fn wants_pause(&self) -> bool;
 }
 
-impl Page<'_> {
-    fn scrollbar(&self) -> usize {
-        (SCROLLBAR * self.camera.scale) as usize
+/// Usually the middle works. If it is over something that does not scroll the page, such as a map
+/// or an inner list, the others are closer to the sides.
+const AIMS: [f64; 3] = [0.5, 0.9, 0.1];
+
+/// How long to wait for a page.
+#[derive(Clone, Copy)]
+struct Pace {
+    /// Between two pictures.
+    poll: Duration,
+    /// For the first reaction to a scroll.
+    react: Duration,
+    /// How long nothing may change before the page counts as settled.
+    quiet: Duration,
+    /// Go on after this, settled or not.
+    give_up: Duration,
+}
+
+impl Pace {
+    const fn new(react: u64, quiet: u64, give_up: u64) -> Self {
+        Self {
+            poll: Duration::from_millis(60),
+            react: Duration::from_millis(react),
+            quiet: Duration::from_millis(quiet),
+            give_up: Duration::from_millis(give_up),
+        }
+    }
+}
+
+const NORMAL: Pace = Pace::new(500, 0, 2000);
+const SLOW: Pace = Pace::new(1500, 700, 6000);
+
+/// A page in a window on screen.
+struct LiveView<'a> {
+    window: &'a Window,
+    camera: Camera,
+    crop: PixelRect,
+    scroller: Scroller,
+    area: CGRect,
+    panel: CGRect,
+}
+
+impl LiveView<'_> {
+    fn aim(&self, aim: usize) -> CGPoint {
+        CGPoint::new(
+            self.area.min().x + self.area.size.width * AIMS[aim],
+            self.area.mid().y,
+        )
+    }
+}
+
+impl View for LiveView<'_> {
+    fn take(&mut self) -> Result<Frame, CaptureError> {
+        self.camera.take(Some(self.crop))
     }
 
-    /// Captures until two pictures in a row are the same. If `before` is given, it first waits a
-    /// moment for the view to become different from it.
-    fn settled(&self, before: Option<&Frame>) -> Result<Frame, CaptureError> {
-        // How long to wait for a reaction, how long nothing may change, and when to give up.
-        let (react, quiet, give_up) = if self.slow {
-            (1500, 700, 6000)
-        } else {
-            (500, 0, 2000)
-        };
-        let start = Instant::now();
-        let mut last_change = start;
-        let mut last: Option<Frame> = None;
-        loop {
-            sleep(Duration::from_millis(60));
-            let now = self.camera.take(Some(self.crop))?;
-            let same = |other: &Frame| looks_same(other, &now, self.scrollbar());
-            let reacted =
-                start.elapsed() > Duration::from_millis(react) || !before.is_some_and(same);
-            let steady = last.as_ref().is_some_and(same);
-            if !steady {
-                last_change = Instant::now();
-            }
-            let steady = steady && last_change.elapsed() >= Duration::from_millis(quiet);
-            let give_up = start.elapsed() > Duration::from_millis(give_up);
-            if (reacted && steady) || give_up || self.stop.load(Ordering::Relaxed) {
-                return Ok(now);
-            }
-            last = Some(now);
-        }
+    fn scroll(&mut self, aim: usize, points: i32) {
+        // Small events like those of a trackpad, except to get to the top.
+        let chunk = if points > 5_000 { 10_000 } else { 100 };
+        self.scroller.scroll(self.aim(aim), points, chunk);
+    }
+
+    fn check(&self, aim: usize) -> Result<(), &'static str> {
+        check_target(self.window, self.aim(aim))
+    }
+
+    fn wants_pause(&self) -> bool {
+        self.scroller.user_moved_pointer() && CGRectContainsPoint(self.panel, pointer_position())
     }
 }
 
@@ -227,36 +264,74 @@ pub fn capture(
     slow: bool,
     progress: &dyn Fn(Progress),
 ) -> Result<Option<Shot>, CaptureError> {
-    let stopped = || stop.load(Ordering::Relaxed);
     progress(Progress::Scrolling);
     let camera = Camera::window(window.id)?.without_child_windows();
     let scale = camera.scale;
     let crop = crop_for(&camera, window, area)?;
-    let page = Page {
+    let mut view = LiveView {
+        window,
         camera,
         crop,
-        stop,
-        slow,
+        scroller: Scroller::new(area, window.bounds),
+        area,
+        panel,
     };
-    let mut scroller = Scroller::new(area, window.bounds);
-    // Usually the middle works. If it is over something that does not scroll the page, such as a
-    // map or an inner list, try closer to the sides.
-    let aims =
-        [0.5, 0.9, 0.1].map(|x| CGPoint::new(area.min().x + area.size.width * x, area.mid().y));
-    let mut aim = 0;
+    let pace = if slow { SLOW } else { NORMAL };
+    join_page(&mut view, scale, pace, stop, progress)
+}
 
-    let mut view = Rc::new(page.settled(None)?);
+/// Captures until two pictures in a row are the same. If `before` is given, it first waits a
+/// moment for the view to become different from it.
+fn settled(
+    view: &mut dyn View,
+    before: Option<&Frame>,
+    scrollbar: usize,
+    pace: Pace,
+    stop: &AtomicBool,
+) -> Result<Rc<Frame>, CaptureError> {
+    let start = Instant::now();
+    let mut last_change = start;
+    let mut last: Option<Frame> = None;
+    loop {
+        sleep(pace.poll);
+        let now = view.take()?;
+        let same = |other: &Frame| looks_same(other, &now, scrollbar);
+        let reacted = start.elapsed() > pace.react || !before.is_some_and(same);
+        let steady = last.as_ref().is_some_and(same);
+        if !steady {
+            last_change = Instant::now();
+        }
+        let settled = reacted && steady && last_change.elapsed() >= pace.quiet;
+        if settled || start.elapsed() > pace.give_up || stop.load(Ordering::Relaxed) {
+            return Ok(Rc::new(now));
+        }
+        last = Some(now);
+    }
+}
+
+/// Scrolls through a page from top to bottom and joins what it sees.
+fn join_page(
+    page: &mut dyn View,
+    scale: f64,
+    pace: Pace,
+    stop: &AtomicBool,
+    progress: &dyn Fn(Progress),
+) -> Result<Option<Shot>, CaptureError> {
+    let scrollbar = (SCROLLBAR * scale) as usize;
+    let stopped = || stop.load(Ordering::Relaxed);
+    let mut aim = 0;
+    let mut view = settled(page, None, scrollbar, pace, stop)?;
     // One big scroll is enough for most apps, but some limit the distance per event. Do not go on
     // for long: chats load older content forever, and animated pages never look the same.
     for _ in 0..4 {
         if stopped() {
             return Ok(None);
         }
-        check_target(window, aims[aim])?;
-        scroller.scroll(aims[aim], 50_000, 10_000);
-        let next = page.settled(Some(&view))?;
-        let at_top = looks_same(&view, &next, page.scrollbar());
-        view = Rc::new(next);
+        page.check(aim)?;
+        page.scroll(aim, 50_000);
+        let next = settled(page, Some(&view), scrollbar, pace, stop)?;
+        let at_top = looks_same(&view, &next, scrollbar);
+        view = next;
         if at_top {
             break;
         }
@@ -265,7 +340,7 @@ pub fn capture(
         return Ok(None);
     }
 
-    let mut stitcher = Stitcher::new(page.scrollbar(), MAX_HEIGHT);
+    let mut stitcher = Stitcher::new(scrollbar, MAX_HEIGHT);
     let mut done = stitcher.push(Rc::clone(&view), 0) == Step::Full;
     let mut problem = None;
     let mut moved = false;
@@ -289,17 +364,14 @@ pub fn capture(
     let mut map = report(&stitcher);
 
     while !done && !stopped() {
-        while scroller.user_moved_pointer()
-            && CGRectContainsPoint(panel, pointer_position())
-            && !stopped()
-        {
+        while page.wants_pause() && !stopped() {
             progress(Progress::Paused);
             sleep(Duration::from_millis(100));
         }
         if stopped() {
             break;
         }
-        if let Err(message) = check_target(window, aims[aim]) {
+        if let Err(message) = page.check(aim) {
             problem = Some(message);
             break;
         }
@@ -307,8 +379,8 @@ pub fn capture(
             .round()
             .max(20.0) as i32;
         let expected = (distance as f64 * scale) as usize;
-        scroller.scroll(aims[aim], -distance, 100);
-        view = Rc::new(page.settled(Some(&view))?);
+        page.scroll(aim, -distance);
+        view = settled(page, Some(&view), scrollbar, pace, stop)?;
         if stopped() {
             break;
         }
@@ -316,8 +388,8 @@ pub fn capture(
         if step == Step::NoMatch {
             // One more try with a larger overlap, which also gives late content time to load.
             let back = distance * 2 / 5;
-            scroller.scroll(aims[aim], back, 100);
-            view = Rc::new(page.settled(Some(&view))?);
+            page.scroll(aim, back);
+            view = settled(page, Some(&view), scrollbar, pace, stop)?;
             if stopped() {
                 break;
             }
@@ -330,11 +402,12 @@ pub fn capture(
             }
             Step::Unchanged => {
                 unchanged += 1;
-                if !moved && aim + 1 < aims.len() {
+                if !moved && aim + 1 < AIMS.len() {
                     aim += 1;
                 } else {
-                    // Ask twice, in case more content loads at the bottom.
-                    done = unchanged >= 2;
+                    // Ask twice, in case more content loads at the bottom, and more often on a
+                    // blank view, which looks the same while it moves.
+                    done = unchanged >= if stitcher.is_blank() { 5 } else { 2 };
                 }
             }
             Step::NoMatch => {
@@ -389,3 +462,6 @@ fn check_target(window: &Window, aim: CGPoint) -> Result<(), &'static str> {
         _ => Err("Stopped early: another window covered the page."),
     }
 }
+
+#[cfg(test)]
+mod tests;

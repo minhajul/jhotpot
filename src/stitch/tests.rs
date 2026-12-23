@@ -233,6 +233,23 @@ fn sticky_header_and_footer() {
 }
 
 #[test]
+fn plain_bars_do_not_hide_a_short_last_scroll() {
+    let plain = |height, shade| {
+        let mut f = blank(height);
+        fill(&mut f, 0, 0, W, height, [shade; 3]);
+        f
+    };
+    let scene = Scene {
+        header: Some(plain(60, 90)),
+        footer: Some(plain(50, 60)),
+        ..Default::default()
+    };
+    for seed in 1..20 {
+        check(&scene, &page(VIEW + 3 * 190 + 30, seed), 190, |_| 190);
+    }
+}
+
+#[test]
 fn header_that_becomes_sticky_after_the_first_frame() {
     let page = page(2000, 3);
     let plain = Scene::default();

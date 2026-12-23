@@ -165,6 +165,18 @@ enum Search {
     Nothing,
 }
 
+/// Rows that did not scroll.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Sticky {
+    /// Heights of the bars, up to their last row with detail. Plain rows after that may just as
+    /// well be blank content, since blank matches blank anywhere.
+    header: usize,
+    footer: usize,
+    /// Heights including those plain rows.
+    same_top: usize,
+    same_bottom: usize,
+}
+
 /// The two frames being compared, old and new.
 struct Pair<'a> {
     old: &'a Frame,
@@ -180,9 +192,8 @@ impl Pair<'_> {
         (self.new_sig.edges[y] | self.old_sig.edges[y + offset]) & mask != 0
     }
 
-    /// Heights of the sticky header and footer: rows that are the same at the same position in
-    /// both frames. Trailing plain rows are not counted, since blank matches blank anywhere.
-    fn sticky(&self, mask: u32) -> (usize, usize) {
+    /// Finds sticky bars: rows that are the same at the same position in both frames.
+    fn sticky(&self, mask: u32) -> Sticky {
         let h = self.height;
         let same = |y: &usize| self.new_sig.diff(*y, self.old_sig, *y) & mask == 0;
         let top_run = (0..h).take_while(same).count();
@@ -191,26 +202,28 @@ impl Pair<'_> {
         let header = (0..top_run).rev().find(detail).map_or(0, |y| y + 1);
         let footer = (h - bottom_run..h).find(detail).map_or(0, |y| h - y);
         if header + footer > h * 7 / 10 {
-            (0, 0)
-        } else {
-            (header, footer)
+            return Sticky::default();
+        }
+        Sticky {
+            header,
+            footer,
+            same_top: top_run,
+            same_bottom: bottom_run,
         }
     }
 
     /// Best run of agreeing rows for one offset, or `None` if the overlap mostly disagrees.
-    fn evaluate(
-        &self,
-        offset: usize,
-        hint: usize,
-        mask: u32,
-        (header, footer): (usize, usize),
-    ) -> Option<Candidate> {
+    fn evaluate(&self, offset: usize, hint: usize, mask: u32, sticky: Sticky) -> Option<Candidate> {
+        let Sticky { header, footer, .. } = sticky;
         let end = self.height.checked_sub(offset + footer)?;
         let overlap = end.checked_sub(header)?;
         if overlap < MIN_RUN {
             return None;
         }
-        let too_short = |run: usize| run < MIN_RUN || run * 100 < overlap * 40;
+        // Plain rows of a bar do not scroll, so they do not count against a match either.
+        let plain = (sticky.same_top - header) + (sticky.same_bottom - footer);
+        let too_short =
+            |run: usize| run < MIN_RUN || run * 100 < overlap.saturating_sub(plain) * 40;
         let soft_limit = mask.count_ones() / 12;
         // Maximum-scoring run of rows (Kadane). Detail counts more than blank rows, and a
         // clearly different row costs more than a few good ones can earn back.
@@ -244,7 +257,11 @@ impl Pair<'_> {
             _ if off <= hint / 4 => 60,
             _ => 90,
         };
-        if too_short(run) {
+        let plain_top = lo.min(sticky.same_top).saturating_sub(header);
+        let plain_bottom = (self.height - footer)
+            .saturating_sub((hi + offset).max(self.height - sticky.same_bottom));
+        let overlap = overlap - plain_top - plain_bottom;
+        if run < MIN_RUN || run * 100 < overlap * 40 {
             return None;
         }
         let (mut evidence, mut soft, mut hard) = (0, 0, 0);
@@ -305,7 +322,7 @@ impl Pair<'_> {
         range: std::ops::Range<usize>,
         hint: usize,
         mask: u32,
-        sticky: (usize, usize),
+        sticky: Sticky,
     ) -> Search {
         let mut candidates: Vec<Candidate> = range
             .filter_map(|d| self.evaluate(d, hint, mask, sticky))
@@ -376,7 +393,7 @@ impl Pair<'_> {
 
     /// Bands that stay put while the rest moves, widened by one because their edge can fall
     /// inside a neighbouring band.
-    fn fixed_bands(&self, (header, footer): (usize, usize)) -> u32 {
+    fn fixed_bands(&self, Sticky { header, footer, .. }: Sticky) -> u32 {
         let rows = header..self.height - footer;
         let limit = rows.len() / 50;
         let mut fixed = 0u32;
@@ -395,7 +412,7 @@ impl Pair<'_> {
     }
 
     /// Bands that agree at an offset close to the hint.
-    fn agreeing_bands(&self, offset: usize, (header, footer): (usize, usize)) -> u32 {
+    fn agreeing_bands(&self, offset: usize, Sticky { header, footer, .. }: Sticky) -> u32 {
         let rows = header..self.height.saturating_sub(offset + footer);
         let mut bad = [0usize; BANDS];
         for y in rows.clone() {
@@ -414,13 +431,13 @@ impl Pair<'_> {
         let whole = 1..self.height;
         let sticky = self.sticky(ALL_BANDS);
         let mut estimate = Search::Nothing;
-        for s in [sticky, (0, 0)] {
+        for s in [sticky, Sticky::default()] {
             match self.search(whole.clone(), hint, ALL_BANDS, s) {
                 found @ Search::Found(_) => return (found, false),
                 e @ Search::Estimated(_) if matches!(estimate, Search::Nothing) => estimate = e,
                 _ => {}
             }
-            if sticky == (0, 0) {
+            if sticky == Sticky::default() {
                 break;
             }
         }
@@ -541,6 +558,15 @@ impl Stitcher {
         self.changed_from
     }
 
+    /// Whether the middle of the last accepted frame shows nothing at all.
+    pub fn is_blank(&self) -> bool {
+        self.prev.as_ref().is_some_and(|(_, signature)| {
+            let rows = signature.edges.len();
+            let middle = &signature.edges[rows / 4..rows * 3 / 4];
+            middle.iter().all(|&edges| edges == 0)
+        })
+    }
+
     /// Part of the viewport not covered by sticky elements, as far as known.
     pub fn free_height(&self) -> usize {
         self.prev
@@ -601,7 +627,7 @@ impl Stitcher {
         self.changed_from = keep / stride;
         self.out.extend_from_slice(added);
 
-        let (header, footer) = pair.sticky(ALL_BANDS);
+        let Sticky { header, footer, .. } = pair.sticky(ALL_BANDS);
         let bottom = frame.height - (c.hi + c.offset);
         self.covered = (header.max(c.lo) + footer.max(bottom)).min(frame.height / 2);
         if !estimated {
