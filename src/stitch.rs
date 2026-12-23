@@ -11,6 +11,7 @@
 //! the last frame).
 
 /// Tightly packed 8-bit BGRA pixels, top row first.
+#[derive(Clone)]
 pub struct Frame {
     pub width: usize,
     pub height: usize,
@@ -83,7 +84,7 @@ impl Signature {
                     continue;
                 }
                 let (mut sum, mut diff, mut last) = (0u32, 0u32, None);
-                for px in row[x0 * 4..x1 * 4].chunks_exact(4) {
+                for px in row[x0 * 4..x1 * 4].as_chunks::<4>().0 {
                     let luma = (px[0] as u32 * 29 + px[1] as u32 * 150 + px[2] as u32 * 77) >> 8;
                     sum += luma;
                     diff += luma.abs_diff(last.unwrap_or(luma));
@@ -271,8 +272,10 @@ impl Pair<'_> {
             for b in (0..BANDS).filter(|b| mask >> b & 1 == 1) {
                 let (x0, x1) = band_range(b, self.usable_width);
                 let pixels = new[x0 * 4..x1 * 4]
-                    .chunks_exact(4)
-                    .zip(old[x0 * 4..x1 * 4].chunks_exact(4));
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(old[x0 * 4..x1 * 4].as_chunks::<4>().0);
                 for (p, q) in pixels {
                     let d = [0, 1, 2].map(|i| p[i].abs_diff(q[i]));
                     sum += d.iter().map(|&v| v as u64).sum::<u64>();
@@ -479,7 +482,7 @@ impl Pair<'_> {
 
 /// Builds the tall image one frame at a time. Only the previous frame is kept besides the output.
 pub struct Stitcher {
-    usable_margin: usize,
+    scrollbar: usize,
     max_height: usize,
     out: Vec<u8>,
     prev: Option<(Frame, Signature)>,
@@ -493,7 +496,7 @@ impl Stitcher {
     /// `scrollbar` is the width in pixels of the strip on the right that is not compared.
     pub fn new(scrollbar: usize, max_height: usize) -> Self {
         Self {
-            usable_margin: scrollbar,
+            scrollbar,
             max_height,
             out: Vec::new(),
             prev: None,
@@ -525,7 +528,7 @@ impl Stitcher {
     /// Adds a frame that was captured after scrolling down by about `expected` pixels since the
     /// last frame that was accepted.
     pub fn push(&mut self, frame: Frame, expected: usize) -> Step {
-        let usable_width = frame.width - self.usable_margin.min(frame.width / 8);
+        let usable_width = frame.width - self.scrollbar.min(frame.width / 8);
         let sig = Signature::new(&frame, usable_width);
         let Some((prev, prev_sig)) = &self.prev else {
             self.out = frame.data.clone();
@@ -607,22 +610,26 @@ impl Stitcher {
 }
 
 /// Whether two captures look the same, ignoring tiny differences. Used to wait for scrolling and
-/// loading to settle, so it samples pixels instead of checking them all.
-pub fn looks_same(a: &Frame, b: &Frame) -> bool {
+/// loading to settle, so it samples rows instead of checking them all. The rightmost `scrollbar`
+/// pixels are ignored, because scrollbars fade in and out.
+pub fn looks_same(a: &Frame, b: &Frame, scrollbar: usize) -> bool {
     if (a.width, a.height) != (b.width, b.height) {
         return false;
     }
+    let width = a.width - scrollbar.min(a.width / 8);
     let (mut different, mut count) = (0usize, 0usize);
     for y in (0..a.height).step_by(3) {
-        let (ra, rb) = (a.row(y), b.row(y));
+        let (ra, rb) = (&a.row(y)[..width * 4], &b.row(y)[..width * 4]);
         if ra != rb {
             different += ra
-                .chunks_exact(4)
-                .zip(rb.chunks_exact(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(rb.as_chunks::<4>().0)
                 .filter(|(p, q)| (0..3).any(|i| p[i].abs_diff(q[i]) > 10))
                 .count();
         }
-        count += a.width;
+        count += width;
     }
     different * 5000 <= count
 }
