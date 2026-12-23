@@ -1,8 +1,9 @@
-//! The preview window: the picture, drawing tools above it, and Copy, Save and Close below it.
+//! The preview window: a toolbar with the drawing tools, Save and Copy, and the picture.
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use block2::RcBlock;
 use dispatch2::MainThreadBound;
@@ -10,36 +11,39 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSColor, NSEventModifierFlags,
-    NSFontWeightRegular, NSImage, NSImageSymbolConfiguration, NSLineBreakMode, NSModalResponse,
-    NSModalResponseOK, NSSavePanel, NSScreen, NSScrollView, NSSegmentSwitchTracking,
-    NSSegmentedControl, NSTextField, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSAppearanceCustomization, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle,
+    NSButton, NSColor, NSImage, NSImageSymbolConfiguration, NSMenu, NSMenuItem, NSMenuToolbarItem,
+    NSModalResponse, NSModalResponseOK, NSSavePanel, NSScreen, NSSegmentSwitchTracking,
+    NSSegmentedControl, NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode,
+    NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem, NSToolbarItemVisibilityPriorityHigh,
+    NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowToolbarStyle,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSArray, NSNotification, NSObject, NSObjectProtocol, NSString, ns_string};
+use objc2_foundation::{
+    NSArray, NSNotification, NSObject, NSObjectProtocol, NSSet, NSString, ns_string,
+};
 use objc2_uniform_type_identifiers::UTType;
 
 use crate::capture::Shot;
-use crate::drawing::{self, Color, Mark, PictureView, Style, Tool};
+use crate::drawing::{self, Mark, PictureView, Style, TOOL_KEYS, Tool};
 use crate::export::{self, Format};
+use crate::look::{self, Card, Color, symbol};
 use crate::permissions::{activate, confirm, show_error};
 use crate::settings::Settings;
 use crate::stitch::Frame;
-use crate::threads::{on_main, run_in_background};
+use crate::threads::{later, on_main, run_in_background};
+use crate::viewer::{MAP_WIDTH, MapView, banner, scroll_view};
 
-const BAR_HEIGHT: f64 = 52.0;
-const TOOLBAR_HEIGHT: f64 = 44.0;
-const MIN_WIDTH: f64 = 700.0;
-const BUTTON: CGSize = CGSize::new(96.0, 32.0);
+const MIN_SIZE: CGSize = CGSize::new(780.0, 420.0);
 
-/// The first choice puts the tools away.
+/// The first choice puts the tools away. In the order of `TOOL_KEYS`.
 const TOOLS: [(&str, &str, Option<Tool>); 6] = [
-    ("cursorarrow", "No tool", None),
+    ("cursorarrow", "Look around", None),
     ("arrow.up.right", "Arrow", Some(Tool::Arrow)),
     ("rectangle", "Rectangle", Some(Tool::Rectangle)),
     ("scribble", "Pen", Some(Tool::Pen)),
     ("textformat", "Text", Some(Tool::Text)),
-    ("rectangle.fill", "Hide with a black box", Some(Tool::Hide)),
+    ("rectangle.fill", "Hide", Some(Tool::Hide)),
 ];
 const COLORS: [(&str, Color); 6] = [
     ("Red", (0.90, 0.16, 0.14)),
@@ -83,8 +87,13 @@ struct PreviewIvars {
     frame: Arc<Frame>,
     scale: f64,
     window: Retained<NSWindow>,
-    status: Retained<NSTextField>,
+    /// Size of the picture, for the subtitle.
+    size: String,
     picture: Retained<PictureView>,
+    tools: Retained<NSSegmentedControl>,
+    /// Colours and widths, only visible while a tool uses them.
+    styles: Retained<Card>,
+    copy_button: Retained<NSButton>,
     color: Cell<Color>,
     width: Cell<f64>,
     /// Revision of the drawing in the last export.
@@ -123,9 +132,34 @@ define_class!(
         }
     }
 
+    // SAFETY: the signatures match the protocol.
+    unsafe impl NSToolbarDelegate for Preview {
+        #[unsafe(method_id(toolbar:itemForItemIdentifier:willBeInsertedIntoToolbar:))]
+        fn item(
+            &self,
+            _: &NSToolbar,
+            identifier: &NSString,
+            _: bool,
+        ) -> Option<Retained<NSToolbarItem>> {
+            self.toolbar_item(identifier)
+        }
+
+        #[unsafe(method_id(toolbarDefaultItemIdentifiers:))]
+        fn default_items(&self, _: &NSToolbar) -> Retained<NSArray<NSString>> {
+            NSArray::from_slice(&toolbar_items())
+        }
+
+        #[unsafe(method_id(toolbarAllowedItemIdentifiers:))]
+        fn allowed_items(&self, _: &NSToolbar) -> Retained<NSArray<NSString>> {
+            NSArray::from_slice(&toolbar_items())
+        }
+    }
+
     // Button actions, all with the standard signature.
     impl Preview {
-        #[unsafe(method(copyImage:))]
+        // Named like the standard action, so Cmd+C in the hidden Edit menu copies the picture,
+        // or the selected text while typing.
+        #[unsafe(method(copy:))]
         fn copy_image(&self, _: Option<&AnyObject>) {
             self.copy();
         }
@@ -140,10 +174,27 @@ define_class!(
             self.save(Format::Pdf(Settings::load().paper));
         }
 
-        #[unsafe(method(closePreview:))]
-        fn close_preview(&self, _: Option<&AnyObject>) {
-            // Unlike `close`, this asks `windowShouldClose:` first.
-            self.ivars().window.performClose(None);
+        #[unsafe(method(chooseToolWithKey:))]
+        fn choose_tool_with_key(&self, key: &NSString) {
+            let index = TOOL_KEYS.find(&key.to_string().to_lowercase()).unwrap_or(0);
+            if index < TOOLS.len() {
+                self.choose_tool(index);
+            } else if self.ivars().picture.has_tool() {
+                // Esc puts the tool away first, and closes the window the next time.
+                self.choose_tool(0);
+            } else {
+                self.ivars().window.performClose(None);
+            }
+        }
+
+        #[unsafe(method(validateToolbarItem:))]
+        fn validate(&self, item: &NSToolbarItem) -> bool {
+            let picture = &self.ivars().picture;
+            match item.itemIdentifier().to_string().as_str() {
+                "undo" => picture.can_undo(),
+                "redo" => picture.can_redo(),
+                _ => true,
+            }
         }
 
         #[unsafe(method(undoMark:))]
@@ -162,7 +213,7 @@ define_class!(
             let index = control.selectedSegment().max(0) as usize;
             let row = control.tag();
             if row == Row::Tool as isize {
-                return ivars.picture.set_tool(TOOLS[index].2);
+                return self.choose_tool(index);
             }
             if row == Row::Color as isize {
                 ivars.color.set(COLORS[index].1);
@@ -177,18 +228,42 @@ define_class!(
     }
 );
 
+/// Items of the toolbar, from left to right. The tools are kept in the middle.
+fn toolbar_items() -> [&'static NSString; 7] {
+    // SAFETY: a constant string.
+    let space = unsafe { NSToolbarFlexibleSpaceItemIdentifier };
+    [
+        space,
+        ns_string!("tools"),
+        space,
+        ns_string!("undo"),
+        ns_string!("redo"),
+        ns_string!("save"),
+        ns_string!("copy"),
+    ]
+}
+
 impl Preview {
     fn new(mtm: MainThreadMarker, shot: Shot) -> Retained<Self> {
-        let Shot { frame, scale, note } = shot;
-        let picture = CGSize::new(frame.width as f64 / scale, frame.height as f64 / scale);
+        let Shot {
+            frame,
+            scale,
+            note,
+            map,
+        } = shot;
+        let picture_size = CGSize::new(frame.width as f64 / scale, frame.height as f64 / scale);
         let screen =
             NSScreen::mainScreen(mtm).map_or(CGSize::new(1280.0, 800.0), |s| s.visibleFrame().size);
-        // Room for a scrollbar next to a tall picture.
-        let size = CGSize::new(
-            (picture.width + 16.0).clamp(MIN_WIDTH, (screen.width * 0.85).max(MIN_WIDTH)),
-            (picture.height + BAR_HEIGHT + TOOLBAR_HEIGHT)
-                .clamp(320.0, (screen.height * 0.85).max(320.0)),
-        );
+        // Some air around small pictures; large ones get most of the screen.
+        let fit = |picture: f64, min: f64, screen: f64| {
+            (picture + 48.0).clamp(min, (screen * 0.85).max(min))
+        };
+        let height = fit(picture_size.height, MIN_SIZE.height, screen.height);
+        // Only worth its space if there is a lot to scroll.
+        let map = map.filter(|_| picture_size.height > height * 1.8);
+        let map_width = if map.is_some() { MAP_WIDTH } else { 0.0 };
+        let width = fit(picture_size.width + map_width, MIN_SIZE.width, screen.width);
+        let size = CGSize::new(width, height);
         let style = NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable
             | NSWindowStyleMask::Miniaturizable
@@ -207,25 +282,53 @@ impl Preview {
             window
         };
         window.setTitle(ns_string!("Jhotpot"));
-        window.setContentMinSize(CGSize::new(MIN_WIDTH, 280.0));
-
-        let status = NSTextField::labelWithString(ns_string!(""), mtm);
-        status.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        status.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-        status.setFrame(CGRect::new(
-            CGPoint::new(14.0, 17.0),
-            CGSize::new(size.width - 4.0 * BUTTON.width - 32.0, 18.0),
-        ));
-        status.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        window.setContentMinSize(MIN_SIZE);
 
         let (color, width) = (COLORS[0].1, WIDTHS[1].1);
         let picture = PictureView::new(mtm, frame.clone(), scale, Style { color, width });
+        let names = TOOLS.map(|(_, name, _)| name);
+        let tools = choices(
+            mtm,
+            Row::Tool,
+            &TOOLS.map(|(image, name, _)| symbol(image, name)),
+            &std::array::from_fn::<_, 6, _>(|i| {
+                let key = TOOL_KEYS[i..i + 1].to_uppercase();
+                format!("{} ({key})", names[i])
+            }),
+        );
+        let colors = choices(
+            mtm,
+            Row::Color,
+            &COLORS.each_ref().map(swatch),
+            &COLORS.map(|(name, _)| name.to_string()),
+        );
+        let widths = choices(
+            mtm,
+            Row::Width,
+            &WIDTHS.each_ref().map(dot),
+            &WIDTHS.map(|(name, _)| name.to_string()),
+        );
+        widths.setSelectedSegment(1);
+        let styles = style_card(mtm, &colors, &widths);
+
+        let copy_button = NSButton::initWithFrame(NSButton::alloc(mtm), CGRect::ZERO);
+        copy_button.setBezelStyle(NSBezelStyle::Toolbar);
+        copy_button.setBezelColor(Some(&NSColor::controlAccentColor()));
+        copy_button.setToolTip(Some(ns_string!("Copy the picture (Cmd+C)")));
+
         let this = Self::alloc(mtm).set_ivars(PreviewIvars {
-            frame: frame.clone(),
+            size: format!(
+                "{} × {} px",
+                look::thousands(frame.width),
+                look::thousands(frame.height)
+            ),
+            frame,
             scale,
             window: window.clone(),
-            status: status.clone(),
             picture: picture.clone(),
+            tools: tools.clone(),
+            styles: styles.clone(),
+            copy_button: copy_button.clone(),
             color: Cell::new(color),
             width: Cell::new(width),
             exported: Cell::new(0),
@@ -233,110 +336,154 @@ impl Preview {
         });
         // SAFETY: the designated initializer of NSObject.
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
-        window.setDelegate(Some(ProtocolObject::from_ref(&*this)));
-        if let Some(content) = window.contentView() {
-            content.addSubview(&scroll_view(mtm, &picture, size));
-            this.add_tools(mtm, &content, size);
-            this.add_buttons(mtm, &content, size.width);
-            content.addSubview(&status);
-        }
-
-        let pixels = format!("{} × {} px", frame.width, frame.height);
-        match note {
-            Some(note) => {
-                this.set_status(&note);
-                window.setSubtitle(&NSString::from_str(&pixels));
+        // SAFETY: this object implements the actions. It outlives the window with the controls,
+        // which it owns.
+        unsafe {
+            for control in [&tools, &colors, &widths] {
+                control.setTarget(Some(&this));
+                control.setAction(Some(sel!(chooseStyle:)));
             }
-            None => this.set_status(&pixels),
+            copy_button.setTarget(Some(&this));
+            copy_button.setAction(Some(sel!(copy:)));
         }
+        this.set_copy_title("Copy");
+        window.setDelegate(Some(ProtocolObject::from_ref(&*this)));
+
+        let toolbar = NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), ns_string!("preview"));
+        toolbar.setDelegate(Some(ProtocolObject::from_ref(&*this)));
+        toolbar.setDisplayMode(NSToolbarDisplayMode::IconOnly);
+        toolbar.setAllowsUserCustomization(false);
+        toolbar.setCenteredItemIdentifiers(&NSSet::from_slice(&[ns_string!("tools")]));
+        window.setToolbarStyle(NSWindowToolbarStyle::Unified);
+        window.setToolbar(Some(&toolbar));
+
+        // The toolbar can change the size, so lay out what is left.
+        window.setContentSize(size);
+        if let Some(content) = window.contentView() {
+            let space = content.bounds().size;
+            let mut height = space.height;
+            if let Some(note) = note {
+                let banner = banner(mtm, &note, space.width);
+                height -= banner.frame().size.height;
+                banner.setFrameOrigin(CGPoint::new(0.0, height));
+                content.addSubview(&banner);
+            }
+            let area = CGSize::new(space.width - map_width, height);
+            let scroll = scroll_view(mtm, &picture, CGRect::new(CGPoint::ZERO, area));
+            content.addSubview(&scroll);
+            if let Some(map) = map {
+                let place = CGRect::new(
+                    CGPoint::new(area.width, 0.0),
+                    CGSize::new(map_width, height),
+                );
+                content.addSubview(&MapView::new(mtm, map, scroll, place));
+            }
+            let x = (area.width - styles.frame().size.width) / 2.0;
+            styles.setFrameOrigin(CGPoint::new(x, 20.0));
+            styles.setHidden(true);
+            content.addSubview(&styles);
+        }
+        this.set_status("");
         window.makeFirstResponder(Some(&picture));
         window.center();
         this
     }
 
-    fn add_buttons(&self, mtm: MainThreadMarker, content: &NSView, width: f64) {
-        let command = NSEventModifierFlags::Command;
-        let none = NSEventModifierFlags::empty();
-        let buttons: [(&str, Sel, &str, NSEventModifierFlags); 4] = [
-            ("Close", sel!(closePreview:), "\u{1b}", none),
-            ("Save PDF", sel!(savePdf:), "", none),
-            ("Save PNG", sel!(savePng:), "s", command),
-            ("Copy", sel!(copyImage:), "c", command),
-        ];
-        for (i, (title, action, key, modifiers)) in buttons.into_iter().enumerate() {
-            // SAFETY: this object implements the action. It outlives the window, which it owns.
-            let button = unsafe {
-                NSButton::buttonWithTitle_target_action(
-                    &NSString::from_str(title),
-                    Some(self),
-                    Some(action),
-                    mtm,
-                )
-            };
-            button.setKeyEquivalent(&NSString::from_str(key));
-            button.setKeyEquivalentModifierMask(modifiers);
-            let x = width - 12.0 - (i + 1) as f64 * BUTTON.width;
-            button.setFrame(CGRect::new(CGPoint::new(x, 10.0), BUTTON));
-            button.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
-            content.addSubview(&button);
-        }
+    fn choose_tool(&self, index: usize) {
+        let ivars = self.ivars();
+        let tool = TOOLS[index].2;
+        ivars.tools.setSelectedSegment(index as isize);
+        ivars.picture.set_tool(tool);
+        // The box for hiding things is always black.
+        ivars
+            .styles
+            .setHidden(matches!(tool, None | Some(Tool::Hide)));
+        ivars.window.makeFirstResponder(Some(&ivars.picture));
     }
 
-    /// The row above the picture.
-    fn add_tools(&self, mtm: MainThreadMarker, content: &NSView, window: CGSize) {
-        let tools = choices(
-            mtm,
-            self,
-            Row::Tool,
-            &TOOLS.map(|(image, name, _)| symbol(image, name)),
-            &TOOLS.map(|(_, name, _)| name),
-        );
-        let colors = choices(
-            mtm,
-            self,
-            Row::Color,
-            &COLORS.each_ref().map(swatch),
-            &COLORS.map(|(name, _)| name),
-        );
-        let widths = choices(
-            mtm,
-            self,
-            Row::Width,
-            &WIDTHS.each_ref().map(dot),
-            &WIDTHS.map(|(name, _)| name),
-        );
-        widths.setSelectedSegment(1);
-        let [undo, redo] = [
-            // An upper case key means that Shift is held.
-            ("arrow.uturn.backward", "Undo", sel!(undoMark:), "z"),
-            ("arrow.uturn.forward", "Redo", sel!(redoMark:), "Z"),
-        ]
-        .map(|(image, name, action, key)| {
-            // SAFETY: as for the buttons below the picture.
-            let button = unsafe {
-                NSButton::buttonWithImage_target_action(
-                    &symbol(image, name),
-                    Some(self),
-                    Some(action),
-                    mtm,
-                )
-            };
-            button.setToolTip(Some(&NSString::from_str(name)));
-            button.setKeyEquivalent(&NSString::from_str(key));
-            button.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
-            button
-        });
-
-        let mut x = 14.0;
-        let views: [&NSView; 5] = [&tools, &colors, &widths, &undo, &redo];
-        for (view, gap) in views.into_iter().zip([14.0, 14.0, 14.0, 4.0, 0.0]) {
-            let size = view.frame().size;
-            let y = window.height - (TOOLBAR_HEIGHT + size.height) / 2.0;
-            view.setFrameOrigin(CGPoint::new(x, y));
-            view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
-            content.addSubview(view);
-            x += size.width + gap;
+    fn toolbar_item(&self, identifier: &NSString) -> Option<Retained<NSToolbarItem>> {
+        let mtm = self.mtm();
+        let plain = |label: &str, tip: &str, image: &str, action: Sel| {
+            let item = NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), identifier);
+            set_up_item(&item, label, tip, image);
+            // SAFETY: this object implements the actions and outlives the toolbar.
+            unsafe {
+                item.setTarget(Some(self));
+                item.setAction(Some(action));
+            }
+            item
+        };
+        let with_view = |label: &str, view: &NSView| {
+            let item = NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), identifier);
+            item.setLabel(&NSString::from_str(label));
+            item.setView(Some(view));
+            item
+        };
+        let name = identifier.to_string();
+        let item = match name.as_str() {
+            "tools" => with_view("Tools", &self.ivars().tools),
+            "copy" => with_view("Copy", &self.ivars().copy_button),
+            "undo" => plain(
+                "Undo",
+                "Undo (Cmd+Z)",
+                "arrow.uturn.backward",
+                sel!(undoMark:),
+            ),
+            "redo" => {
+                let tip = "Redo (Shift+Cmd+Z)";
+                plain("Redo", tip, "arrow.uturn.forward", sel!(redoMark:))
+            }
+            "save" => {
+                let item = NSMenuToolbarItem::initWithItemIdentifier(
+                    NSMenuToolbarItem::alloc(mtm),
+                    identifier,
+                );
+                set_up_item(
+                    &item,
+                    "Save",
+                    "Save as PNG (Cmd+S)",
+                    "square.and.arrow.down",
+                );
+                let menu = NSMenu::new(mtm);
+                for (title, action) in [
+                    ("Save as PNG…", sel!(savePng:)),
+                    ("Save as PDF…", sel!(savePdf:)),
+                ] {
+                    // SAFETY: this object implements the actions and outlives the menu.
+                    let entry = unsafe {
+                        NSMenuItem::initWithTitle_action_keyEquivalent(
+                            NSMenuItem::alloc(mtm),
+                            &NSString::from_str(title),
+                            Some(action),
+                            ns_string!(""),
+                        )
+                    };
+                    // SAFETY: as above.
+                    unsafe { entry.setTarget(Some(self)) };
+                    menu.addItem(&entry);
+                }
+                item.setMenu(&menu);
+                item.setShowsIndicator(true);
+                // SAFETY: as above.
+                unsafe {
+                    item.setTarget(Some(self));
+                    item.setAction(Some(sel!(savePng:)));
+                }
+                item.into_super()
+            }
+            _ => return None,
+        };
+        // In a narrow window, undo and redo are the first to move to the overflow menu.
+        if matches!(name.as_str(), "tools" | "save" | "copy") {
+            item.setVisibilityPriority(NSToolbarItemVisibilityPriorityHigh);
         }
+        Some(item)
+    }
+
+    fn set_copy_title(&self, title: &str) {
+        let button = &self.ivars().copy_button;
+        button.setTitle(&NSString::from_str(title));
+        button.sizeToFit();
     }
 
     fn has_unsaved_marks(&self) -> bool {
@@ -357,10 +504,14 @@ impl Preview {
         }
     }
 
+    /// Shows the size of the picture and what just happened, under the title.
     fn set_status(&self, text: &str) {
-        let text = NSString::from_str(text);
-        self.ivars().status.setStringValue(&text);
-        self.ivars().status.setToolTip(Some(&text));
+        let ivars = self.ivars();
+        let subtitle = match text {
+            "" => ivars.size.clone(),
+            _ => format!("{} · {text}", ivars.size),
+        };
+        ivars.window.setSubtitle(&NSString::from_str(&subtitle));
     }
 
     /// Shows the outcome of an export.
@@ -369,7 +520,7 @@ impl Preview {
         match result {
             Ok(message) => self.set_status(&message),
             Err(message) => {
-                self.set_status("Not saved.");
+                self.set_status("Not saved");
                 show_error(self.mtm(), "The capture could not be exported", &message);
             }
         }
@@ -379,7 +530,7 @@ impl Preview {
         if self.ivars().busy.replace(true) {
             return;
         }
-        self.set_status("Copying…");
+        self.set_copy_title("Copying…");
         let export = self.start_export();
         run_in_background(move || {
             let data = export
@@ -388,8 +539,14 @@ impl Preview {
             on_main(move |mtm| {
                 let result = data
                     .and_then(export::copy_to_clipboard)
-                    .map(|()| "Copied.".to_string());
+                    .map(|()| "Copied".to_string());
+                let preview = export.preview.get(mtm).clone();
+                preview.set_copy_title(if result.is_ok() { "Copied ✓" } else { "Copy" });
                 export.finish(mtm, result);
+                let preview = MainThreadBound::new(preview, mtm);
+                later(Duration::from_millis(1500), move |mtm| {
+                    preview.get(mtm).set_copy_title("Copy");
+                });
             });
         });
     }
@@ -422,7 +579,7 @@ impl Preview {
                 let saved = export
                     .picture()
                     .and_then(|frame| export::save(&frame, export.scale, format, path));
-                let result = saved.map(|()| format!("Saved “{}”.", export::file_name(path)));
+                let result = saved.map(|()| format!("Saved “{}”", export::file_name(path)));
                 on_main(move |mtm| export.finish(mtm, result));
             });
         });
@@ -470,42 +627,45 @@ pub fn may_quit(mtm: MainThreadMarker) -> bool {
     !previews.iter().any(|p| p.has_unsaved_marks()) || confirm_discard(mtm, "Quit")
 }
 
-fn scroll_view(
+fn set_up_item(item: &NSToolbarItem, label: &str, tip: &str, image: &str) {
+    item.setLabel(&NSString::from_str(label));
+    item.setToolTip(Some(&NSString::from_str(tip)));
+    item.setImage(Some(&symbol(image, label)));
+    item.setBordered(true);
+}
+
+/// The choices that float over the picture while drawing.
+fn style_card(
     mtm: MainThreadMarker,
-    picture: &PictureView,
-    window: CGSize,
-) -> Retained<NSScrollView> {
-    let area = CGRect::new(
-        CGPoint::new(0.0, BAR_HEIGHT),
-        CGSize::new(window.width, window.height - BAR_HEIGHT - TOOLBAR_HEIGHT),
+    colors: &NSSegmentedControl,
+    widths: &NSSegmentedControl,
+) -> Retained<Card> {
+    let (a, b) = (colors.frame().size, widths.frame().size);
+    let size = CGSize::new(a.width + b.width + 36.0, a.height + 20.0);
+    let card = Card::new(mtm, size, &look::color(look::INK, 0.94), size.height / 2.0);
+    card.setAppearance(look::dark().as_deref());
+    card.add(colors, 14.0, 10.0);
+    card.add(widths, a.width + 22.0, 10.0);
+    card.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewMaxXMargin,
     );
-    let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), area);
-    scroll.setAutoresizingMask(
-        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
-    );
-    scroll.setHasVerticalScroller(true);
-    scroll.setHasHorizontalScroller(true);
-    scroll.setAutohidesScrollers(true);
-    scroll.setBackgroundColor(&NSColor::underPageBackgroundColor());
-    scroll.setDocumentView(Some(picture));
-    scroll
+    card
 }
 
 /// A row of choices of which one is selected, such as the tools. The tag tells the rows apart.
 fn choices(
     mtm: MainThreadMarker,
-    target: &Preview,
     row: Row,
     images: &[Retained<NSImage>],
-    names: &[&str],
+    names: &[String],
 ) -> Retained<NSSegmentedControl> {
-    // SAFETY: the target implements `chooseStyle:` and outlives the window with the control.
+    // SAFETY: the target and the action are set later.
     let control = unsafe {
         NSSegmentedControl::segmentedControlWithImages_trackingMode_target_action(
             &NSArray::from_retained_slice(images),
             NSSegmentSwitchTracking::SelectOne,
-            Some(target),
-            Some(sel!(chooseStyle:)),
+            None,
+            None,
             mtm,
         )
     };
@@ -517,17 +677,8 @@ fn choices(
     control
 }
 
-fn symbol(name: &str, description: &str) -> Retained<NSImage> {
-    NSImage::imageWithSystemSymbolName_accessibilityDescription(
-        &NSString::from_str(name),
-        Some(&NSString::from_str(description)),
-    )
-    .unwrap_or_default()
-}
-
-fn swatch(&(name, (r, g, b)): &(&str, Color)) -> Retained<NSImage> {
-    let color = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0);
-    let palette = NSArray::from_retained_slice(&[color]);
+fn swatch(&(name, color): &(&str, Color)) -> Retained<NSImage> {
+    let palette = NSArray::from_retained_slice(&[look::color(color, 1.0)]);
     circle(
         name,
         &NSImageSymbolConfiguration::configurationWithPaletteColors(&palette),
@@ -536,11 +687,12 @@ fn swatch(&(name, (r, g, b)): &(&str, Color)) -> Retained<NSImage> {
 
 /// A dot that grows with the line width.
 fn dot(&(name, width): &(&str, f64)) -> Retained<NSImage> {
-    // SAFETY: the weight is a constant.
-    let weight = unsafe { NSFontWeightRegular };
     circle(
         name,
-        &NSImageSymbolConfiguration::configurationWithPointSize_weight(3.0 + width * 1.5, weight),
+        &NSImageSymbolConfiguration::configurationWithPointSize_weight(
+            3.0 + width * 1.5,
+            look::regular(),
+        ),
     )
 }
 

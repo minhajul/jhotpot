@@ -16,16 +16,29 @@ use objc2_core_graphics::{
 use crate::capture::{Camera, CaptureError, PixelRect, Shot};
 use crate::stitch::{Frame, Step, Stitcher, looks_same};
 use crate::target::{self, Window};
+use crate::thumbnail::Thumbnail;
 
+const THUMBNAIL_WIDTH: usize = 360;
 const MAX_HEIGHT: usize = 40_000;
 /// Share of the free height to scroll per step. The rest is the overlap used for matching.
 const STEP: f64 = 0.7;
 /// Width in points of the strip on the right that may show a scrollbar.
 pub const SCROLLBAR: f64 = 16.0;
 
+/// How far a capture has come.
+pub struct Joined {
+    pub picture: Arc<Frame>,
+    /// Height of the real picture in pixels. The rest is in pixels of that as well.
+    pub height: usize,
+    /// Height of the visible part of the page.
+    pub view: usize,
+    /// Where the last two views start.
+    pub tops: [usize; 2],
+}
+
 pub enum Progress {
     Scrolling,
-    Captured(usize),
+    Captured(Joined),
     Paused,
 }
 
@@ -204,8 +217,8 @@ pub fn crop_for(camera: &Camera, window: &Window, area: CGRect) -> Result<PixelR
 /// Captures the scrollable `area` of `window`, which must be inside it, from top to bottom until
 /// `stop` is set. Returns `None` if stopped before anything was captured.
 ///
-/// Scrolling pauses while the pointer is on the progress `panel`: the pointer is borrowed for a
-/// moment on every scroll, and a click on Stop would miss.
+/// Scrolling pauses while the user has the pointer on the progress `panel`: the pointer is borrowed
+/// for a moment on every scroll, and a click on Stop would miss.
 pub fn capture(
     window: &Window,
     area: CGRect,
@@ -257,10 +270,29 @@ pub fn capture(
     let mut problem = None;
     let mut moved = false;
     let mut unchanged = 0;
-    progress(Progress::Captured(stitcher.height()));
+    let view_height = view.height;
+    let mut thumbnail = Thumbnail::new(view.width, THUMBNAIL_WIDTH);
+    let mut top = 0;
+    let mut report = |stitcher: &Stitcher| {
+        thumbnail.update(stitcher.pixels(), stitcher.changed_from());
+        let height = stitcher.height();
+        let last = std::mem::replace(&mut top, height.saturating_sub(view_height));
+        let picture = Arc::new(thumbnail.frame());
+        progress(Progress::Captured(Joined {
+            picture: picture.clone(),
+            height,
+            view: view_height,
+            tops: [last, top],
+        }));
+        picture
+    };
+    let mut map = report(&stitcher);
 
     while !done && !stopped() {
-        while CGRectContainsPoint(panel, pointer_position()) && !stopped() {
+        while scroller.user_moved_pointer()
+            && CGRectContainsPoint(panel, pointer_position())
+            && !stopped()
+        {
             progress(Progress::Paused);
             sleep(Duration::from_millis(100));
         }
@@ -317,7 +349,7 @@ pub fn capture(
                 done = true;
             }
         }
-        progress(Progress::Captured(stitcher.height()));
+        map = report(&stitcher);
     }
 
     let notes = stitcher.notes();
@@ -338,6 +370,7 @@ pub fn capture(
         frame: Arc::new(frame),
         scale,
         note,
+        map: Some(map),
     }))
 }
 

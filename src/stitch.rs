@@ -498,6 +498,7 @@ pub struct Stitcher {
     out: Vec<u8>,
     prev: Option<(Rc<Frame>, Signature)>,
     covered: usize,
+    changed_from: usize,
     /// The last content-based match was where the hint said it would be.
     hint_trusted: bool,
     notes: Notes,
@@ -512,6 +513,7 @@ impl Stitcher {
             out: Vec::new(),
             prev: None,
             covered: 0,
+            changed_from: 0,
             hint_trusted: false,
             notes: Notes::default(),
         }
@@ -527,6 +529,16 @@ impl Stitcher {
             Some((prev, _)) => self.out.len() / (prev.width * 4),
             None => 0,
         }
+    }
+
+    /// The output so far.
+    pub fn pixels(&self) -> &[u8] {
+        &self.out
+    }
+
+    /// First row that the last accepted frame changed.
+    pub fn changed_from(&self) -> usize {
+        self.changed_from
     }
 
     /// Part of the viewport not covered by sticky elements, as far as known.
@@ -586,6 +598,7 @@ impl Stitcher {
             }
         }
         self.out.truncate(keep);
+        self.changed_from = keep / stride;
         self.out.extend_from_slice(added);
 
         let (header, footer) = pair.sticky(ALL_BANDS);

@@ -16,13 +16,17 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    CGContext, CGRectContainsPoint, CGRectInset, CGRectIntegral, CGRectIntersectsRect,
+    CGContext, CGImage, CGRectContainsPoint, CGRectInset, CGRectIntegral, CGRectIntersectsRect,
     CGRectStandardize, CGRectUnion,
 };
 use objc2_foundation::{NSDictionary, NSNotification, NSString, ns_string};
 
 use crate::capture::{bitmap_context, to_image};
+use crate::look::{Color, color};
 use crate::stitch::Frame;
+
+/// Keys for no tool, then for each tool in the order of the variants, and Esc.
+pub const TOOL_KEYS: &str = "varpth\u{1b}";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
@@ -33,9 +37,6 @@ pub enum Tool {
     /// A solid box that replaces what is under it.
     Hide,
 }
-
-/// Red, green and blue, 0 to 1.
-pub type Color = (f64, f64, f64);
 
 /// What new marks look like.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -118,9 +119,7 @@ impl Mark {
 
     /// Paints into the current graphics context, which must have its origin at the top left.
     fn paint(&self) {
-        let (r, g, b) = self.style.color;
-        let color = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0);
-        color.set();
+        color(self.style.color, 1.0).set();
         let path = NSBezierPath::bezierPath();
         path.setLineWidth(self.style.width);
         path.setLineCapStyle(NSLineCapStyle::Round);
@@ -178,8 +177,7 @@ fn with_text<R>(
     mark: &Mark,
     f: impl FnOnce(&NSString, &NSDictionary<NSString, AnyObject>) -> R,
 ) -> R {
-    let (r, g, b) = mark.style.color;
-    let color = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0);
+    let color = color(mark.style.color, 1.0);
     let font = NSFont::boldSystemFontOfSize(mark.style.font_size());
     // SAFETY: the keys are constant strings.
     let keys = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
@@ -246,6 +244,27 @@ pub fn flatten(frame: &Arc<Frame>, scale: f64, marks: &[Mark]) -> Result<Arc<Fra
         height,
         data,
     }))
+}
+
+/// Draws a whole picture into a view with its origin at the top left.
+pub fn draw_frame(frame: &Arc<Frame>, rect: CGRect) {
+    if let Some(image) = to_image(frame, 0, frame.height) {
+        draw_image(&image, rect);
+    }
+}
+
+/// CoreGraphics draws images upside down in such a view, so turn them around.
+fn draw_image(image: &CGImage, rect: CGRect) {
+    let Some(context) = NSGraphicsContext::currentContext() else {
+        return;
+    };
+    let context = context.CGContext();
+    let context = Some(&*context);
+    CGContext::save_g_state(context);
+    CGContext::translate_ctm(context, rect.origin.x, rect.max().y);
+    CGContext::scale_ctm(context, 1.0, -1.0);
+    CGContext::draw_image(context, CGRect::new(CGPoint::ZERO, rect.size), Some(image));
+    CGContext::restore_g_state(context);
 }
 
 pub struct PictureIvars {
@@ -329,6 +348,21 @@ define_class!(
             }
         }
 
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            // The preview handles these, as the delegate of the window. The rest scrolls.
+            let key = event.charactersIgnoringModifiers();
+            let key = key.filter(|key| TOOL_KEYS.contains(&key.to_string().to_lowercase()));
+            // SAFETY: the action takes an object, and the key is a string.
+            let handled = key.is_some_and(|key| unsafe {
+                self.tryToPerform_with(sel!(chooseToolWithKey:), Some(&key))
+            });
+            if !handled {
+                // SAFETY: the method of the superclass, with the same argument.
+                unsafe { msg_send![super(self), keyDown: event] }
+            }
+        }
+
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             if self.finish_typing(true) {
@@ -403,21 +437,11 @@ impl PictureView {
         if first >= last {
             return;
         }
-        let (Some(image), Some(context)) = (
-            to_image(frame, first, last - first),
-            NSGraphicsContext::currentContext(),
-        ) else {
-            return;
-        };
-        let context = context.CGContext();
-        let context = Some(&*context);
         let size = CGSize::new(frame.width as f64 / scale, (last - first) as f64 / scale);
-        // CoreGraphics draws images upside down in a flipped view.
-        CGContext::save_g_state(context);
-        CGContext::translate_ctm(context, 0.0, last as f64 / scale);
-        CGContext::scale_ctm(context, 1.0, -1.0);
-        CGContext::draw_image(context, CGRect::new(CGPoint::ZERO, size), Some(&image));
-        CGContext::restore_g_state(context);
+        let origin = CGPoint::new(0.0, first as f64 / scale);
+        if let Some(image) = to_image(frame, first, last - first) {
+            draw_image(&image, CGRect::new(origin, size));
+        }
     }
 
     /// Pointer position, limited to the picture.
@@ -434,6 +458,18 @@ impl PictureView {
         if let Some(window) = self.window() {
             window.invalidateCursorRectsForView(self);
         }
+    }
+
+    pub fn has_tool(&self) -> bool {
+        self.ivars().tool.get().is_some()
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.ivars().typing.borrow().is_some() || !self.ivars().drawing.borrow().marks.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.ivars().drawing.borrow().undone.is_empty()
     }
 
     pub fn set_style(&self, style: Style) {
@@ -475,13 +511,10 @@ impl PictureView {
     }
 
     fn start_typing(&self, mark: Mark) {
-        let (r, g, b) = mark.style.color;
         let origin = mark.points[0];
         let field = NSTextField::textFieldWithString(ns_string!(""), self.mtm());
         field.setFont(Some(&NSFont::boldSystemFontOfSize(mark.style.font_size())));
-        field.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-            r, g, b, 1.0,
-        )));
+        field.setTextColor(Some(&color(mark.style.color, 1.0)));
         field.setPlaceholderString(Some(ns_string!("Type, then press Return")));
         field.setBezeled(false);
         field.setBordered(false);

@@ -10,7 +10,8 @@ version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 target_dir=${CARGO_TARGET_DIR:-target}
 app=dist/Jhotpot.app
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp assets/Jhotpot.icns "$app/Contents/Resources/"
 cp "$target_dir/release/jhotpot" "$app/Contents/MacOS/Jhotpot"
 
 cat > "$app/Contents/Info.plist" <<EOF
@@ -21,6 +22,7 @@ cat > "$app/Contents/Info.plist" <<EOF
     <key>CFBundleIdentifier</key><string>com.jhotpot.app</string>
     <key>CFBundleName</key><string>Jhotpot</string>
     <key>CFBundleExecutable</key><string>Jhotpot</string>
+    <key>CFBundleIconFile</key><string>Jhotpot</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleShortVersionString</key><string>$version</string>

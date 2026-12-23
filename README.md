@@ -3,7 +3,7 @@
 A very small macOS menu bar app for screenshots: a window, a selection, or an entire scrolling page
 joined into one tall image.
 
-- **Small:** a binary of about 0.5 MB that uses practically no CPU when idle.
+- **Small:** a binary of about 0.6 MB that uses practically no CPU when idle.
 - **Native:** written in Rust on Apple's own frameworks. No web view, no GUI toolkit.
 - **Private:** no network access, analytics or auto-update.
 
@@ -26,7 +26,7 @@ open dist/Jhotpot.app
 ```
 
 To keep it, move `dist/Jhotpot.app` to your Applications folder. The app has no Dock icon; look for
-the camera viewfinder in the menu bar.
+two overlapping squares in the menu bar. A window explains the permissions and shortcuts the first time.
 
 ## Use
 
@@ -38,20 +38,24 @@ the camera viewfinder in the menu bar.
 
 Each capture opens in a preview window, unless you choose otherwise in Settings:
 
-| Button   | Shortcut |                                                               |
-| -------- | -------- | ------------------------------------------------------------- |
-| Copy     | Cmd+C    | Puts the image on the clipboard                               |
-| Save PNG | Cmd+S    | Saves at full resolution                                      |
-| Save PDF |          | Splits into pages, cut between lines of text if possible      |
-| Close    | Esc      |                                                               |
+| Action      | Shortcut |                                                            |
+| ----------- | -------- | ---------------------------------------------------------- |
+| Copy        | Cmd+C    | Puts the image on the clipboard                            |
+| Save as PNG | Cmd+S    | Saves at full resolution                                   |
+| Save as PDF |          | Splits into pages, cut between lines of text if possible   |
+| Close       | Esc      | Puts a drawing tool away first, if one is in use           |
 
-**Drawing:** the row above the picture has an arrow, a rectangle, a pen, text, and a black box to hide
-things, in six colours and three line widths. Undo with Cmd+Z and redo with Shift+Cmd+Z. Press Return
+Pinch to zoom. Next to an entire page is a map of all of it: click or drag there to go somewhere. A
+yellow strip tells you if part of a capture may be wrong.
+
+**Drawing:** arrow (A), rectangle (R), pen (P), text (T), and a black box to hide things (H), in six
+colours and three line widths. V puts the tools away. Undo with Cmd+Z and redo with Shift+Cmd+Z. Press Return
 to finish a text and Esc to drop it. The drawing becomes part of the picture when you copy or save. The
 black box replaces the pixels under it, so what it hides is not in the file.
 
 **Entire pages:** Jhotpot scrolls the page for you, so leave the window alone until it is done. A
-small panel shows the progress. Press Stop or Esc to end early and keep what was captured. If
+small panel shows the page growing: the last two views in yellow and blue, and green where they were
+joined. Press Stop or Esc to end early and keep what was captured. If
 Jhotpot cannot find the part that scrolls, it asks you to drag a rectangle over it.
 
 ## Settings
@@ -72,8 +76,8 @@ If part of it may be wrong, the preview opens anyway to tell you.
 
 ## Permissions
 
-macOS asks for these when they are first needed. You find them in System Settings > Privacy &
-Security.
+**Permissions and Shortcuts…** in the menu shows what is missing and lets you allow it. The window also
+opens when a capture needs a permission that is not there.
 
 | Permission                      | Needed for        | Why                                     |
 | ------------------------------- | ----------------- | --------------------------------------- |
@@ -86,7 +90,8 @@ Quit and reopen Jhotpot after turning on screen recording.
 ### macOS keeps asking after a rebuild
 
 By default the app is signed ad hoc. macOS then sees every rebuild as a different app and can ask for
-the permissions again, even though the switches still look on. Reset them and grant them again:
+the permissions again, even though the switches still look on. Choose **Start Over** in the permissions
+window, or run this, and allow them again:
 
 ```sh
 tccutil reset ScreenCapture com.jhotpot.app
@@ -143,12 +148,18 @@ cargo fmt --check
 | `src/capture.rs`     | Takes pictures with ScreenCaptureKit                   |
 | `src/page.rs`        | Scroll, wait, capture, repeat                          |
 | `src/stitch.rs`      | Joins the pictures; pure Rust, no macOS dependencies   |
+| `src/thumbnail.rs`   | Small version of a growing page; pure Rust             |
 | `src/overlay.rs`     | Selection overlay and progress panel                   |
-| `src/preview.rs`     | Preview window                                         |
+| `src/preview.rs`     | Preview window and its toolbar                         |
+| `src/viewer.rs`      | Centring, map and warning strip of the preview         |
+| `src/welcome.rs`     | Permissions and shortcuts window                       |
+| `src/look.rs`        | Colours, symbol and shared pieces of the interface     |
 | `src/drawing.rs`     | Drawing on a picture                                   |
 | `src/settings.rs`    | Settings and their window                              |
 | `src/export.rs`      | PNG, PDF and the clipboard                             |
 | `src/threads.rs`     | Moves work between the main thread and workers         |
+
+The app icon is drawn in `assets/icon.svg`. Run `assets/make-icon.sh` after changing it.
 
 ## License
 

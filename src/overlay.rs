@@ -1,24 +1,28 @@
 //! The dimmed selection overlay and the small progress panel.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBackingStoreType, NSButton, NSColor, NSCompositingOperation, NSCursor, NSEvent, NSFont,
-    NSPanel, NSRectFillUsingOperation, NSScreen, NSScreenSaverWindowLevel, NSStatusWindowLevel,
-    NSTextField, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowSharingType,
-    NSWindowStyleMask,
+    NSAppearanceCustomization, NSBackingStoreType, NSButton, NSColor, NSCompositingOperation,
+    NSCursor, NSEvent, NSPanel, NSRectFillUsingOperation, NSScreen, NSScreenSaverWindowLevel,
+    NSStatusWindowLevel, NSTextField, NSView, NSWindow, NSWindowCollectionBehavior,
+    NSWindowSharingType, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    CGRectContainsPoint, CGRectInset, CGRectOffset, CGRectStandardize, CGRectUnion,
+    CGRectContainsPoint, CGRectInset, CGRectIntersection, CGRectOffset, CGRectStandardize,
+    CGRectUnion,
 };
 use objc2_foundation::{NSNumber, NSString, ns_string};
 
+use crate::drawing::draw_frame;
 use crate::hotkeys::ESCAPE;
+use crate::look::{self, Card, paint_sheet};
+use crate::page::{Joined, Progress};
 use crate::threads::on_main;
 
 /// A rectangle the user dragged, in points from the top left.
@@ -36,6 +40,8 @@ pub type Finish = Arc<dyn Fn(MainThreadMarker, Option<Selection>) + Send + Sync>
 
 struct OverlayIvars {
     display: u32,
+    /// Pixels per point.
+    scale: f64,
     /// Top left of the screen in global top-left coordinates.
     origin: CGPoint,
     start: Cell<Option<CGPoint>>,
@@ -97,17 +103,31 @@ define_class!(
             if rect.is_empty() {
                 return;
             }
-            // A white frame around a clear hole.
-            NSColor::whiteColor().set();
-            let outer = CGRectInset(rect, -1.0, -1.0);
+            // A yellow frame around a clear hole.
+            look::color(look::YELLOW, 1.0).set();
+            let outer = CGRectInset(rect, -2.0, -2.0);
             NSRectFillUsingOperation(outer, NSCompositingOperation::Copy);
             NSColor::clearColor().set();
             NSRectFillUsingOperation(rect, NSCompositingOperation::Copy);
+
+            // The size in pixels, below the frame or inside it at the bottom of the screen.
+            let pixels = |points: f64| look::thousands((points * self.ivars().scale) as usize);
+            let size = format!("{} × {}", pixels(rect.size.width), pixels(rect.size.height));
+            let below = rect.max().y + 20.0;
+            let y = if below + 14.0 < self.bounds().size.height {
+                below
+            } else {
+                rect.max().y - 20.0
+            };
+            let x = rect.mid().x.clamp(60.0, self.bounds().size.width - 60.0);
+            look::draw_pill(&size, CGPoint::new(x, y));
         }
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             self.ivars().start.set(Some(self.location(event)));
+            // The hint has done its job and could be in the way.
+            self.subviews().iter().for_each(|hint| hint.setHidden(true));
         }
 
         #[unsafe(method(mouseDragged:))]
@@ -124,6 +144,7 @@ define_class!(
             if local.size.width < 4.0 || local.size.height < 4.0 {
                 // A click, not a drag: let the user try again.
                 ivars.rect.set(CGRect::ZERO);
+                self.subviews().iter().for_each(|hint| hint.setHidden(false));
                 self.setNeedsDisplay(true);
                 return;
             }
@@ -166,8 +187,8 @@ impl OverlayView {
         let size = CGSize::new(end.x - start.x, end.y - start.y);
         let rect = CGRectStandardize(CGRect::new(start, size));
         let old = self.ivars().rect.replace(rect);
-        // Only what changed, including the white frame: a full screen is a lot of pixels.
-        self.setNeedsDisplayInRect(CGRectInset(CGRectUnion(old, rect), -2.0, -2.0));
+        // Only what changed, with the frame and the size: a full screen is a lot of pixels.
+        self.setNeedsDisplayInRect(CGRectInset(CGRectUnion(old, rect), -130.0, -40.0));
     }
 }
 
@@ -253,6 +274,7 @@ fn overlay_window(
     let bounds = CGRect::new(CGPoint::ZERO, frame.size);
     let view = OverlayView::alloc(mtm).set_ivars(OverlayIvars {
         display,
+        scale: screen.backingScaleFactor(),
         origin: flip(mtm, frame).origin,
         start: Cell::new(None),
         rect: Cell::new(CGRect::ZERO),
@@ -261,28 +283,78 @@ fn overlay_window(
     // SAFETY: the designated initializer of NSView.
     let view: Retained<OverlayView> = unsafe { msg_send![super(view), initWithFrame: bounds] };
 
-    let label = NSTextField::labelWithString(&NSString::from_str(hint), mtm);
-    label.setTextColor(Some(&NSColor::whiteColor()));
-    label.setFont(Some(&NSFont::boldSystemFontOfSize(16.0)));
-    label.sizeToFit();
+    let label = look::label(mtm, hint, 15.0, look::semibold(), &NSColor::whiteColor());
     let size = label.frame().size;
-    label.setFrame(CGRect::new(
-        CGPoint::new((frame.size.width - size.width) / 2.0, 60.0),
-        size,
-    ));
-    view.addSubview(&label);
+    let pill = CGSize::new(size.width + 36.0, size.height + 20.0);
+    let card = Card::new(mtm, pill, &look::color(look::INK, 0.92), pill.height / 2.0);
+    card.add(&label, 18.0, 10.0);
+    card.setFrameOrigin(CGPoint::new((frame.size.width - pill.width) / 2.0, 72.0));
+    view.addSubview(&card);
     window.setContentView(Some(&view));
     window.makeFirstResponder(Some(&view));
     Some(window)
 }
 
-/// Floating panel with a status line and a Stop button. Dropping it removes it.
+struct JoiningIvars {
+    joined: RefCell<Option<Joined>>,
+}
+
+define_class!(
+    // SAFETY: NSView allows subclassing, and there is no Drop.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = JoiningIvars]
+    #[name = "JhotpotJoiningView"]
+    /// Shows the page growing: everything so far, with the last two views on it, yellow and blue,
+    /// and green where they were joined.
+    struct JoiningView;
+
+    // The signatures match those of NSView.
+    impl JoiningView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw(&self, _: CGRect) {
+            let joined = self.ivars().joined.borrow();
+            let Some(joined) = &*joined else { return };
+            let picture = &joined.picture;
+            let space = self.bounds().size;
+            let (width, height) = (picture.width as f64, picture.height as f64);
+            let scale = (space.width / width).min(space.height / height);
+            let size = CGSize::new(width * scale, height * scale);
+            let left = (space.width - size.width) / 2.0;
+            draw_frame(picture, CGRect::new(CGPoint::new(left, 0.0), size));
+
+            // From rows of the real picture to this view.
+            let rows = size.height / joined.height.max(1) as f64;
+            let sheet = |top: usize| {
+                let origin = CGPoint::new(left, top as f64 * rows);
+                CGRect::new(origin, CGSize::new(size.width, joined.view as f64 * rows))
+            };
+            let [last, now] = joined.tops.map(sheet);
+            if last == now {
+                return paint_sheet(now, look::BLUE);
+            }
+            paint_sheet(last, look::YELLOW);
+            paint_sheet(now, look::BLUE);
+            look::color(look::GREEN, 0.75).set();
+            let overlap = CGRectIntersection(last, now);
+            NSRectFillUsingOperation(overlap, NSCompositingOperation::SourceOver);
+        }
+    }
+);
+
+/// Floating panel that shows a capture in progress, with a Stop button. Dropping it removes it.
 pub struct ProgressPanel {
     window: Retained<NSPanel>,
+    view: Retained<JoiningView>,
     label: Retained<NSTextField>,
 }
 
-const PANEL: CGSize = CGSize::new(300.0, 52.0);
+const PANEL_WIDTH: f64 = 204.0;
 
 impl ProgressPanel {
     /// `area` is the page being captured, in global top-left coordinates. The panel goes to a
@@ -295,14 +367,13 @@ impl ProgressPanel {
             .or(NSScreen::mainScreen(mtm))
             .map_or(CGRect::ZERO, |s| s.visibleFrame());
         let (min, max) = (screen.min(), screen.max());
-        let (left, right) = (min.x + 16.0, max.x - PANEL.width - 16.0);
-        let (bottom, top) = (min.y + 16.0, max.y - PANEL.height - 48.0);
-        let page = flip(mtm, area);
-        // Scroll events are sent along the middle of the page.
-        let blocks = |p: &CGPoint| {
-            let y = page.mid().y;
-            y > p.y - 40.0 && y < p.y + PANEL.height + 40.0
-        };
+        // Low enough to stay clear of the middle, where the scroll events go.
+        let height = (screen.size.height / 2.0 - 90.0).clamp(180.0, 340.0);
+        let size = CGSize::new(PANEL_WIDTH, height);
+        let (left, right) = (min.x + 16.0, max.x - size.width - 16.0);
+        let (bottom, top) = (min.y + 16.0, max.y - size.height - 16.0);
+        let middle = flip(mtm, area).mid().y;
+        let blocks = |p: &CGPoint| middle > p.y - 20.0 && middle < p.y + size.height + 20.0;
         let corners = [(right, top), (left, top), (right, bottom), (left, bottom)]
             .map(|(x, y)| CGPoint::new(x, y));
         let origin = corners
@@ -310,13 +381,10 @@ impl ProgressPanel {
             .find(|p| !blocks(p))
             .unwrap_or(corners[0]);
 
-        let style = NSWindowStyleMask::Titled
-            | NSWindowStyleMask::UtilityWindow
-            | NSWindowStyleMask::NonactivatingPanel;
         let window = NSPanel::initWithContentRect_styleMask_backing_defer(
             NSPanel::alloc(mtm),
-            CGRect::new(origin, PANEL),
-            style,
+            CGRect::new(origin, size),
+            NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
             NSBackingStoreType::Buffered,
             false,
         );
@@ -329,12 +397,25 @@ impl ProgressPanel {
         window.setHidesOnDeactivate(false);
         window.setBecomesKeyOnlyIfNeeded(true);
         window.setMovable(false);
+        window.setOpaque(false);
+        window.setBackgroundColor(Some(&NSColor::clearColor()));
+        window.setHasShadow(true);
+        // The panel is dark in both modes, so its button has to be as well.
+        window.setAppearance(look::dark().as_deref());
 
-        let label = NSTextField::labelWithString(ns_string!("Starting…"), mtm);
-        label.setFrame(CGRect::new(
-            CGPoint::new(14.0, 17.0),
-            CGSize::new(PANEL.width - 110.0, 18.0),
-        ));
+        let card = Card::new(mtm, size, &look::color(look::INK, 0.96), 14.0);
+        let view = JoiningView::alloc(mtm).set_ivars(JoiningIvars {
+            joined: RefCell::new(None),
+        });
+        let space = CGSize::new(size.width - 28.0, size.height - 80.0);
+        // SAFETY: the designated initializer of NSView.
+        let view: Retained<JoiningView> =
+            unsafe { msg_send![super(view), initWithFrame: CGRect::new(CGPoint::ZERO, space)] };
+        card.add(&view, 14.0, 14.0);
+        let white = NSColor::whiteColor();
+        let label = look::label(mtm, "Finding the page…", 12.0, look::semibold(), &white);
+        label.setFrameSize(CGSize::new(size.width - 98.0, 32.0));
+        card.add(&label, 12.0, size.height - 48.0);
         // SAFETY: the target implements `stopCapture:` and lives as long as the app.
         let stop = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -344,20 +425,30 @@ impl ProgressPanel {
                 mtm,
             )
         };
-        stop.setFrame(CGRect::new(
-            CGPoint::new(PANEL.width - 88.0, 10.0),
-            CGSize::new(76.0, 32.0),
-        ));
-        if let Some(content) = window.contentView() {
-            content.addSubview(&label);
-            content.addSubview(&stop);
-        }
+        stop.setToolTip(Some(ns_string!("Keep what was captured (Esc)")));
+        stop.setFrameSize(CGSize::new(66.0, 32.0));
+        card.add(&stop, size.width - 78.0, size.height - 48.0);
+        window.setContentView(Some(&card));
         window.orderFrontRegardless();
-        Self { window, label }
+        Self {
+            window,
+            view,
+            label,
+        }
     }
 
-    pub fn set_status(&self, text: &str) {
-        self.label.setStringValue(&NSString::from_str(text));
+    pub fn update(&self, progress: Progress) {
+        let text = match progress {
+            Progress::Scrolling => "Going to\nthe top…".to_string(),
+            Progress::Paused => "Paused while\nyou are here".to_string(),
+            Progress::Captured(joined) => {
+                let text = format!("{} px\njoined", look::thousands(joined.height));
+                self.view.ivars().joined.replace(Some(joined));
+                self.view.setNeedsDisplay(true);
+                text
+            }
+        };
+        self.label.setStringValue(&NSString::from_str(&text));
     }
 
     /// Position in global top-left coordinates.

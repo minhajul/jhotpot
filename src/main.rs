@@ -7,6 +7,7 @@ mod capture;
 mod drawing;
 mod export;
 mod hotkeys;
+mod look;
 mod overlay;
 mod page;
 mod permissions;
@@ -15,6 +16,9 @@ mod settings;
 mod stitch;
 mod target;
 mod threads;
+mod thumbnail;
+mod viewer;
+mod welcome;
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -36,16 +40,19 @@ use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString, ns_
 use capture::{Camera, CaptureError, Shot};
 use hotkeys::{ENTIRE_PAGE, ESCAPE, HotKey, SELECTION, Shortcut, VISIBLE_PART};
 use overlay::{Overlay, ProgressPanel, Selection};
-use page::Progress;
 use permissions::{Permission, show_error};
 use settings::{After, Settings};
 use target::Window;
-use threads::{on_main, run_in_background};
+use threads::{later, on_main, run_in_background};
 
-const MENU: [(&str, &Shortcut); 3] = [
-    ("Capture Entire Page", &ENTIRE_PAGE),
-    ("Capture Visible Part", &VISIBLE_PART),
-    ("Capture Selection", &SELECTION),
+const MENU: [(&str, &str, &Shortcut); 3] = [
+    (
+        "Capture Entire Page",
+        "arrow.up.and.down.text.horizontal",
+        &ENTIRE_PAGE,
+    ),
+    ("Capture Visible Part", "macwindow", &VISIBLE_PART),
+    ("Capture Selection", "rectangle.dashed", &SELECTION),
 ];
 
 /// Main thread state.
@@ -119,6 +126,11 @@ define_class!(
             settings::show(self.mtm());
         }
 
+        #[unsafe(method(showWelcome:))]
+        fn show_welcome(&self, _: Option<&AnyObject>) {
+            welcome::show(self.mtm());
+        }
+
         #[unsafe(method(stopCapture:))]
         fn stop_capture(&self, _: Option<&AnyObject>) {
             cancel(self.mtm());
@@ -143,12 +155,13 @@ fn set_up(mtm: MainThreadMarker, delegate: &Delegate) {
     let installed = hotkeys::install(shortcut_pressed);
     let menu = NSMenu::new(mtm);
     let mut hot_keys = Vec::new();
-    for (title, shortcut) in MENU {
+    for (title, image, shortcut) in MENU {
         let hot_key = installed.then(|| HotKey::register(shortcut)).flatten();
         let item = menu_item(mtm, title, sel!(capture:), shortcut.key);
         // SAFETY: the delegate implements `capture:` and lives as long as the app.
         unsafe { item.setTarget(Some(delegate)) };
         item.setTag(shortcut.id as isize);
+        item.setImage(Some(&look::symbol(image, "")));
         item.setKeyEquivalentModifierMask(
             NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
         );
@@ -163,10 +176,15 @@ fn set_up(mtm: MainThreadMarker, delegate: &Delegate) {
         menu.addItem(&item);
     }
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-    let item = menu_item(mtm, "Settings…", sel!(showSettings:), ",");
-    // SAFETY: the delegate implements `showSettings:` and lives as long as the app.
-    unsafe { item.setTarget(Some(delegate)) };
-    menu.addItem(&item);
+    for (title, action, key) in [
+        ("Settings…", sel!(showSettings:), ","),
+        ("Permissions and Shortcuts…", sel!(showWelcome:), ""),
+    ] {
+        let item = menu_item(mtm, title, action, key);
+        // SAFETY: the delegate implements both actions and lives as long as the app.
+        unsafe { item.setTarget(Some(delegate)) };
+        menu.addItem(&item);
+    }
     menu.addItem(&menu_item(mtm, "Quit Jhotpot", sel!(terminate:), "q"));
 
     let status_item = NSStatusBar::systemStatusBar().statusItemWithLength(NSSquareStatusItemLength);
@@ -175,38 +193,31 @@ fn set_up(mtm: MainThreadMarker, delegate: &Delegate) {
         a.status_item = Some(status_item);
         a._hot_keys = hot_keys;
     });
-    set_icon(mtm, "camera.viewfinder");
+    set_icon(mtm, &look::menu_bar_icon());
     NSApplication::sharedApplication(mtm).setMainMenu(Some(&edit_menu(mtm)));
+    welcome::show_once(mtm);
 }
 
-/// Shows a symbol in the menu bar.
-fn set_icon(mtm: MainThreadMarker, symbol: &str) {
+fn set_icon(mtm: MainThreadMarker, image: &NSImage) {
     let status_item = app(|a| a.status_item.clone());
-    let Some(button) = status_item.and_then(|item| item.button(mtm)) else {
-        return;
-    };
-    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-        &NSString::from_str(symbol),
-        Some(ns_string!("Jhotpot")),
-    );
-    match image {
-        Some(image) => {
-            image.setTemplate(true);
-            button.setImage(Some(&image));
-        }
-        None => button.setTitle(ns_string!("J")),
+    if let Some(button) = status_item.and_then(|item| item.button(mtm)) {
+        image.setAccessibilityDescription(Some(ns_string!("Jhotpot")));
+        button.setImage(Some(image));
     }
 }
 
-/// Never visible, because the app has no menu bar of its own, but it makes the usual shortcuts
-/// work in text fields and windows.
+/// Never visible, because the app has no menu bar of its own, but it makes the shortcuts work in
+/// windows and text fields. An upper case key means that Shift is held.
 fn edit_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     let edit = NSMenu::new(mtm);
     for (title, action, key) in [
+        ("Undo", sel!(undoMark:), "z"),
+        ("Redo", sel!(redoMark:), "Z"),
         ("Cut", sel!(cut:), "x"),
         ("Copy", sel!(copy:), "c"),
         ("Paste", sel!(paste:), "v"),
         ("Select All", sel!(selectAll:), "a"),
+        ("Save", sel!(savePng:), "s"),
         ("Close", sel!(performClose:), "w"),
     ] {
         edit.addItem(&menu_item(mtm, title, action, key));
@@ -357,15 +368,10 @@ fn scroll_page(mtm: MainThreadMarker, window: Window, area: CGRect) {
     let slow = Settings::load().slow_pages;
     run_in_background(move || {
         let progress = |progress| {
-            let text = match progress {
-                Progress::Scrolling => "Scrolling to the top…".to_string(),
-                Progress::Captured(height) => format!("{height} px captured"),
-                Progress::Paused => "Paused while pointer is here".to_string(),
-            };
             on_main(move |_| {
                 app(|a| {
                     if let Some(panel) = a.capture.as_ref().and_then(|c| c.panel.as_ref()) {
-                        panel.set_status(&text);
+                        panel.update(progress);
                     }
                 });
             });
@@ -379,6 +385,7 @@ fn scroll_page(mtm: MainThreadMarker, window: Window, area: CGRect) {
 fn begin() {
     let mut hidden = preview::windows();
     hidden.extend(settings::window());
+    hidden.extend(welcome::window());
     hidden.retain(|window| window.isVisible());
     for window in &hidden {
         window.orderOut(None);
@@ -402,7 +409,7 @@ fn finish(mtm: MainThreadMarker, result: Result<Option<Shot>, CaptureError>) {
     match result {
         Ok(Some(shot)) => deliver(mtm, shot),
         Ok(None) => {}
-        Err(CaptureError::NotPermitted) => Permission::ScreenRecording.explain(mtm),
+        Err(CaptureError::NotPermitted) => welcome::show(mtm),
         Err(CaptureError::Failed(message)) => show_error(mtm, "The capture failed", &message),
     }
 }
@@ -438,10 +445,9 @@ fn deliver(mtm: MainThreadMarker, mut shot: Shot) {
 
 /// Shows a check mark in the menu bar for a moment, when nothing else tells that it worked.
 fn confirm_with_icon(mtm: MainThreadMarker) {
-    set_icon(mtm, "checkmark");
-    thread::spawn(|| {
-        thread::sleep(Duration::from_millis(1500));
-        on_main(|mtm| set_icon(mtm, "camera.viewfinder"));
+    set_icon(mtm, &look::symbol("checkmark", "Done"));
+    later(Duration::from_millis(1500), |mtm| {
+        set_icon(mtm, &look::menu_bar_icon());
     });
 }
 

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Two pictures of the same page. Where they overlap, they are joined. -->
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="#15181a"/>
+  <rect x="236" y="212" width="420" height="380" rx="34" fill="#ffde3b"/>
+  <rect x="368" y="432" width="420" height="380" rx="34" fill="#8ccfff"/>
+  <path d="M368 466a34 34 0 0 1 34-34h254v126a34 34 0 0 1-34 34H368z" fill="#8cb43b"/>
+  <g fill="#15181a">
+    <rect x="296" y="276" width="250" height="34" rx="17"/>
+    <rect x="296" y="346" width="180" height="34" rx="17"/>
+    <rect x="428" y="495" width="168" height="34" rx="17"/>
+    <rect x="428" y="640" width="300" height="34" rx="17"/>
+    <rect x="428" y="710" width="210" height="34" rx="17"/>
+  </g>
+</svg>

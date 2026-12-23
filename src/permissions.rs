@@ -1,9 +1,9 @@
-//! Privacy permissions and the alerts that explain them.
+//! Privacy permissions, and alerts.
+
+use std::process::Command;
 
 use objc2::MainThreadMarker;
-use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSApplication, NSWorkspace,
-};
+use objc2_app_kit::{NSAlert, NSAlertSecondButtonReturn, NSApplication, NSWorkspace};
 use objc2_application_services::{
     AXIsProcessTrusted, AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt,
 };
@@ -11,14 +11,16 @@ use objc2_core_foundation::{CFBoolean, CFDictionary};
 use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
 use objc2_foundation::{NSString, NSURL, NSUserDefaults, ns_string};
 
-#[derive(Clone, Copy)]
+use crate::welcome;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Permission {
     ScreenRecording,
     Accessibility,
 }
 
 impl Permission {
-    fn granted(self) -> bool {
+    pub fn granted(self) -> bool {
         match self {
             Self::ScreenRecording => CGPreflightScreenCaptureAccess(),
             // SAFETY: no arguments, no preconditions.
@@ -47,53 +49,62 @@ impl Permission {
         }
     }
 
-    /// Checks the permission right before it is needed. If it is missing, the user sees either
-    /// the macOS prompt (first time) or our own alert, and `false` is returned.
-    pub fn ensure(self, mtm: MainThreadMarker) -> bool {
-        if self.granted() {
-            return true;
-        }
-        let asked_key = match self {
+    fn asked_key(self) -> &'static NSString {
+        match self {
             Self::ScreenRecording => ns_string!("askedScreenRecording"),
             Self::Accessibility => ns_string!("askedAccessibility"),
-        };
-        let defaults = NSUserDefaults::standardUserDefaults();
-        let asked = defaults.boolForKey(asked_key);
-        self.request();
-        if asked {
-            self.explain(mtm);
-        } else {
-            defaults.setBool_forKey(true, asked_key);
         }
-        false
     }
 
-    /// Alert with a button that opens the right pane of System Settings.
-    pub fn explain(self, mtm: MainThreadMarker) {
-        let (title, text, pane) = match self {
-            Self::ScreenRecording => (
-                "Jhotpot needs Screen Recording access",
-                "Turn on Jhotpot under Privacy & Security > Screen & System Audio Recording, \
-                 then quit and reopen Jhotpot.",
-                "Privacy_ScreenCapture",
-            ),
-            Self::Accessibility => (
-                "Jhotpot needs Accessibility access",
-                "It is used to find and scroll the page when you capture an entire page, and to hide \
-                 browser tabs if you chose that in Settings. Turn on Jhotpot under Privacy & \
-                 Security > Accessibility, then try again.",
-                "Privacy_Accessibility",
-            ),
-        };
-        let alert = make_alert(mtm, title, text);
-        alert.addButtonWithTitle(ns_string!("Open System Settings"));
-        alert.addButtonWithTitle(ns_string!("Cancel"));
-        if alert.runModal() == NSAlertFirstButtonReturn {
+    /// Whether the user was asked before.
+    pub fn asked(self) -> bool {
+        NSUserDefaults::standardUserDefaults().boolForKey(self.asked_key())
+    }
+
+    /// Checks the permission right before it is needed. If it is missing, this opens the window
+    /// that explains it and returns `false`.
+    pub fn ensure(self, mtm: MainThreadMarker) -> bool {
+        let granted = self.granted();
+        if !granted {
+            welcome::show(mtm);
+        }
+        granted
+    }
+
+    /// Lets the user decide: in the prompt from macOS the first time, in System Settings later,
+    /// because the prompt does not come back.
+    pub fn ask(self) {
+        let asked = self.asked();
+        NSUserDefaults::standardUserDefaults().setBool_forKey(true, self.asked_key());
+        self.request();
+        if asked {
+            let pane = match self {
+                Self::ScreenRecording => "Privacy_ScreenCapture",
+                Self::Accessibility => "Privacy_Accessibility",
+            };
             let url = format!("x-apple.systempreferences:com.apple.preference.security?{pane}");
             if let Some(url) = NSURL::URLWithString(&NSString::from_str(&url)) {
                 NSWorkspace::sharedWorkspace().openURL(&url);
             }
         }
+    }
+
+    /// Makes macOS forget its answer for Jhotpot, and only for Jhotpot. After an update that is
+    /// signed differently, the old answer no longer counts but still shows as allowed.
+    pub fn reset(self) -> Result<(), String> {
+        let service = match self {
+            Self::ScreenRecording => "ScreenCapture",
+            Self::Accessibility => "Accessibility",
+        };
+        let output = Command::new("/usr/bin/tccutil")
+            .args(["reset", service, "com.jhotpot.app"])
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        }
+        NSUserDefaults::standardUserDefaults().setBool_forKey(false, self.asked_key());
+        Ok(())
     }
 }
 

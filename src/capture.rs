@@ -43,6 +43,8 @@ pub struct Shot {
     pub frame: Arc<Frame>,
     pub scale: f64,
     pub note: Option<String>,
+    /// A small version of a tall capture, to find the way in it.
+    pub map: Option<Arc<Frame>>,
 }
 
 /// Region of an image in pixels, from the top left.
@@ -238,6 +240,7 @@ impl Camera {
             frame: Arc::new(self.take(crop)?),
             scale: self.scale,
             note: None,
+            map: None,
         })
     }
 }
