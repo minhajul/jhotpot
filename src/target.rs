@@ -213,12 +213,40 @@ const CHROMIUM_BROWSERS: [&str; 7] = [
     "company.thebrowser",
 ];
 
+const OTHER_BROWSERS: [&str; 5] = [
+    "com.apple.Safari",
+    "org.mozilla",
+    "app.zen-browser",
+    "com.duckduckgo.macos.browser",
+    "com.kagi.kagimacOS",
+];
+
+fn is_one_of(window: &Window, bundle_ids: &[&str]) -> bool {
+    NSRunningApplication::runningApplicationWithProcessIdentifier(window.pid)
+        .and_then(|app| app.bundleIdentifier())
+        .is_some_and(|id| {
+            let id = id.to_string();
+            bundle_ids.iter().any(|known| id.starts_with(known))
+        })
+}
+
+pub fn is_browser(window: &Window) -> bool {
+    is_one_of(window, &CHROMIUM_BROWSERS) || is_one_of(window, &OTHER_BROWSERS)
+}
+
 /// The main scrollable area of a window: the largest web page if there is one, otherwise the
 /// largest scroll area. Talks to the other app, so call it from a worker thread.
 pub fn find_scroll_area(window: &Window) -> Option<CGRect> {
-    let bundle_id = NSRunningApplication::runningApplicationWithProcessIdentifier(window.pid)
-        .and_then(|app| app.bundleIdentifier())
-        .map_or(String::new(), |id| id.to_string());
+    let found = find_areas(window)?;
+    found.web.or(found.scroll)
+}
+
+/// The visible part of the web page in a window. Call it from a worker thread.
+pub fn find_web_page(window: &Window) -> Option<CGRect> {
+    find_areas(window)?.web
+}
+
+fn find_areas(window: &Window) -> Option<Areas> {
     // SAFETY: creating the elements has no preconditions. The timeout applies to all elements
     // when set on the system-wide one, so a hanging app cannot block us for long.
     let app = unsafe {
@@ -244,7 +272,7 @@ pub fn find_scroll_area(window: &Window) -> Option<CGRect> {
         // Chromium only describes its pages when asked. Electron apps have their own switch.
         // Browsers react to the one for assistive apps, which is turned off again afterwards
         // because it slows them down.
-        let browser = CHROMIUM_BROWSERS.iter().any(|b| bundle_id.starts_with(b))
+        let browser = is_one_of(window, &CHROMIUM_BROWSERS)
             && set_flag(&app, "AXEnhancedUserInterface", true);
         if browser || set_flag(&app, "AXManualAccessibility", true) {
             for _ in 0..6 {
@@ -261,5 +289,5 @@ pub fn find_scroll_area(window: &Window) -> Option<CGRect> {
             set_flag(&app, "AXEnhancedUserInterface", false);
         }
     }
-    found.web.or(found.scroll)
+    Some(found)
 }

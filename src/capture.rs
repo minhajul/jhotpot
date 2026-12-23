@@ -40,7 +40,7 @@ impl From<&str> for CaptureError {
 
 /// A finished capture, with the number of pixels per point it was taken at.
 pub struct Shot {
-    pub frame: Frame,
+    pub frame: Arc<Frame>,
     pub scale: f64,
     pub note: Option<String>,
 }
@@ -233,9 +233,9 @@ impl Camera {
         })
     }
 
-    pub fn shot(&self) -> Result<Shot, CaptureError> {
+    pub fn shot(&self, crop: Option<PixelRect>) -> Result<Shot, CaptureError> {
         Ok(Shot {
-            frame: self.take(None)?,
+            frame: Arc::new(self.take(crop)?),
             scale: self.scale,
             note: None,
         })

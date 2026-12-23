@@ -36,18 +36,39 @@ the camera viewfinder in the menu bar.
 | Capture Visible Part | Shift+Cmd+2 | The active window as it is now                      |
 | Capture Selection    | Shift+Cmd+6 | A rectangle that you drag; Esc cancels              |
 
-Each capture opens in a preview window:
+Each capture opens in a preview window, unless you choose otherwise in Settings:
 
 | Button   | Shortcut |                                                               |
 | -------- | -------- | ------------------------------------------------------------- |
 | Copy     | Cmd+C    | Puts the image on the clipboard                               |
 | Save PNG | Cmd+S    | Saves at full resolution                                      |
-| Save PDF |          | Splits into A4 pages, cut between lines of text if possible   |
+| Save PDF |          | Splits into pages, cut between lines of text if possible      |
 | Close    | Esc      |                                                               |
+
+**Drawing:** the row above the picture has an arrow, a rectangle, a pen, text, and a black box to hide
+things, in six colours and three line widths. Undo with Cmd+Z and redo with Shift+Cmd+Z. Press Return
+to finish a text and Esc to drop it. The drawing becomes part of the picture when you copy or save. The
+black box replaces the pixels under it, so what it hides is not in the file.
 
 **Entire pages:** Jhotpot scrolls the page for you, so leave the window alone until it is done. A
 small panel shows the progress. Press Stop or Esc to end early and keep what was captured. If
 Jhotpot cannot find the part that scrolls, it asks you to drag a rectangle over it.
+
+## Settings
+
+Open them from the menu (Cmd+, while it is open).
+
+| Setting                       | What it does                                                         |
+| ----------------------------- | -------------------------------------------------------------------- |
+| After a capture               | Show a preview, copy to the clipboard, or save to a folder           |
+| Save as, Save to              | PNG or PDF, and the folder, for saving without a preview             |
+| PDF pages                     | A4, US Letter, or one long page                                      |
+| Hide browser tabs and toolbar | Capture Visible Part shows only the web page. Needs Accessibility    |
+| Wait longer for slow pages    | For entire pages that load pictures while you scroll                 |
+| Open at login                 | Starts Jhotpot when you log in                                       |
+
+When a capture is copied or saved without a preview, the menu bar icon briefly turns into a check mark.
+If part of it may be wrong, the preview opens anyway to tell you.
 
 ## Permissions
 
@@ -57,7 +78,8 @@ Security.
 | Permission                      | Needed for        | Why                                     |
 | ------------------------------- | ----------------- | --------------------------------------- |
 | Screen & System Audio Recording | Every capture     | To take the picture; no audio is used   |
-| Accessibility                   | Entire pages only | To find the scrollable area and scroll  |
+| Accessibility                   | Entire pages      | To find the scrollable area and scroll  |
+|                                 | Hiding tabs       | To find where the web page starts       |
 
 Quit and reopen Jhotpot after turning on screen recording.
 
@@ -90,6 +112,7 @@ The preview tells you when a capture ended early or when part of it may be off.
   warning.
 - Scrollbars that are visible during the capture are part of the picture.
 - Only vertical scrolling is captured.
+- Marks can be undone, but not moved or edited once they are drawn. Text is a single line.
 - The pointer is moved briefly for every scroll and put back afterwards.
 - Colours are converted to sRGB.
 
@@ -122,7 +145,9 @@ cargo fmt --check
 | `src/stitch.rs`      | Joins the pictures; pure Rust, no macOS dependencies   |
 | `src/overlay.rs`     | Selection overlay and progress panel                   |
 | `src/preview.rs`     | Preview window                                         |
-| `src/export.rs`      | PNG and PDF                                            |
+| `src/drawing.rs`     | Drawing on a picture                                   |
+| `src/settings.rs`    | Settings and their window                              |
+| `src/export.rs`      | PNG, PDF and the clipboard                             |
 | `src/threads.rs`     | Moves work between the main thread and workers         |
 
 ## License

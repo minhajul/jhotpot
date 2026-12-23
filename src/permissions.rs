@@ -79,8 +79,9 @@ impl Permission {
             ),
             Self::Accessibility => (
                 "Jhotpot needs Accessibility access",
-                "It is used to find and scroll the page when you capture an entire page. Turn on \
-                 Jhotpot under Privacy & Security > Accessibility, then try again.",
+                "It is used to find and scroll the page when you capture an entire page, and to hide \
+                 browser tabs if you chose that in Settings. Turn on Jhotpot under Privacy & \
+                 Security > Accessibility, then try again.",
                 "Privacy_Accessibility",
             ),
         };

@@ -1,9 +1,10 @@
 //! PNG and PDF output using ImageIO and CoreGraphics.
 
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG};
 use objc2_core_foundation::{
     CFDictionary, CFMutableData, CFNumber, CFRetained, CFString, CFURL, CGPoint, CGRect, CGSize,
 };
@@ -11,26 +12,50 @@ use objc2_core_graphics::{
     CGContext, CGPDFContextBeginPage, CGPDFContextClose, CGPDFContextCreateWithURL,
     CGPDFContextEndPage,
 };
+use objc2_foundation::{NSData, NSDate, NSDateFormatter, NSLocale, ns_string};
 use objc2_image_io::{CGImageDestination, kCGImagePropertyDPIHeight, kCGImagePropertyDPIWidth};
 
 use crate::capture::to_image;
 use crate::page::SCROLLBAR;
 use crate::stitch::Frame;
 
-/// A4 in PDF points.
-const PAGE: CGSize = CGSize::new(595.276, 841.89);
+/// How a PDF is split into pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Paper {
+    A4,
+    Letter,
+    /// Everything on one page.
+    Long,
+}
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+impl Paper {
+    /// Page size in PDF points for a picture of the given proportions.
+    fn size(self, frame: &Frame) -> CGSize {
+        /// The largest side that PDF readers have to support.
+        const LIMIT: f64 = 14_400.0;
+        match self {
+            Self::A4 => CGSize::new(595.276, 841.89),
+            Self::Letter => CGSize::new(612.0, 792.0),
+            Self::Long => {
+                let proportion = frame.height as f64 / frame.width as f64;
+                let width = (LIMIT / proportion).min(595.276);
+                CGSize::new(width, width * proportion)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     Png,
-    Pdf,
+    Pdf(Paper),
 }
 
 impl Format {
     pub fn extension(self) -> &'static str {
         match self {
             Self::Png => "png",
-            Self::Pdf => "pdf",
+            Self::Pdf(_) => "pdf",
         }
     }
 }
@@ -44,8 +69,58 @@ pub fn save(frame: &Arc<Frame>, scale: f64, format: Format, path: &Path) -> Resu
             let destination = unsafe { CGImageDestination::with_url(&url, &kind, 1, None) };
             write_png(frame, scale, destination)
         }
-        Format::Pdf => write_pdf(frame, scale, &url),
+        Format::Pdf(paper) => write_pdf(frame, scale, paper, &url),
     }
+}
+
+/// Saves without asking, under the default name. Returns the file name.
+pub fn save_to_folder(
+    frame: &Arc<Frame>,
+    scale: f64,
+    format: Format,
+    folder: &Path,
+) -> Result<String, String> {
+    std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let path = free_path(folder, &default_name(), format.extension());
+    save(frame, scale, format, &path)?;
+    Ok(file_name(&path))
+}
+
+pub fn file_name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
+}
+
+/// A path that does not exist yet, so nothing is overwritten.
+fn free_path(folder: &Path, name: &str, extension: &str) -> PathBuf {
+    let first = folder.join(format!("{name}.{extension}"));
+    std::iter::once(first)
+        .chain((2..).map(|i| folder.join(format!("{name} {i}.{extension}"))))
+        .find(|path| !path.exists())
+        .expect("the numbers do not run out")
+}
+
+/// For example `Jhotpot 2026-12-23 at 11.47.00`.
+pub fn default_name() -> String {
+    let formatter = NSDateFormatter::new();
+    // A fixed locale, so the digits and calendar do not depend on the user's settings.
+    formatter.setLocale(Some(&NSLocale::localeWithLocaleIdentifier(ns_string!(
+        "en_US_POSIX"
+    ))));
+    formatter.setDateFormat(Some(ns_string!("'Jhotpot' yyyy-MM-dd 'at' HH.mm.ss")));
+    formatter.stringFromDate(&NSDate::now()).to_string()
+}
+
+/// Puts PNG data on the clipboard. Call it on the main thread.
+pub fn copy_to_clipboard(data: Vec<u8>) -> Result<(), String> {
+    let pasteboard = NSPasteboard::generalPasteboard();
+    pasteboard.clearContents();
+    // SAFETY: the type is a constant string.
+    let kind = unsafe { NSPasteboardTypePNG };
+    pasteboard
+        .setData_forType(Some(&NSData::from_vec(data)), kind)
+        .then_some(())
+        .ok_or("The clipboard did not accept the image.".into())
 }
 
 /// The whole image as PNG data, for the clipboard.
@@ -81,13 +156,17 @@ fn write_png(
         .ok_or("The PNG could not be written.".into())
 }
 
-fn write_pdf(frame: &Arc<Frame>, scale: f64, url: &CFURL) -> Result<(), String> {
-    let media_box = CGRect::new(CGPoint::ZERO, PAGE);
+fn write_pdf(frame: &Arc<Frame>, scale: f64, paper: Paper, url: &CFURL) -> Result<(), String> {
+    let page = paper.size(frame);
+    let media_box = CGRect::new(CGPoint::ZERO, page);
     // SAFETY: the rectangle is valid for the call.
     let context = unsafe { CGPDFContextCreateWithURL(Some(url), &media_box, None) }
         .ok_or("The file could not be created.")?;
-    let points_per_pixel = PAGE.width / frame.width as f64;
-    let rows_per_page = (PAGE.height / points_per_pixel) as usize;
+    let points_per_pixel = page.width / frame.width as f64;
+    let rows_per_page = match paper {
+        Paper::Long => frame.height,
+        _ => (page.height / points_per_pixel) as usize,
+    };
     let mut result = Ok(());
     for rows in split_pages(frame, rows_per_page, (SCROLLBAR * scale) as usize) {
         let Some(image) = to_image(frame, rows.start, rows.len()) else {
@@ -95,12 +174,12 @@ fn write_pdf(frame: &Arc<Frame>, scale: f64, url: &CFURL) -> Result<(), String> 
             break;
         };
         let height = rows.len() as f64 * points_per_pixel;
-        let origin = CGPoint::new(0.0, PAGE.height - height);
+        let origin = CGPoint::new(0.0, page.height - height);
         // SAFETY: the context is a PDF context, and begin and end are balanced.
         unsafe { CGPDFContextBeginPage(Some(&context), None) };
         CGContext::draw_image(
             Some(&context),
-            CGRect::new(origin, CGSize::new(PAGE.width, height)),
+            CGRect::new(origin, CGSize::new(page.width, height)),
             Some(&image),
         );
         CGPDFContextEndPage(Some(&context));
@@ -201,7 +280,10 @@ mod tests {
         let frame = page(200, 900, |y| y % 20 < 10);
         let directory = std::env::temp_dir().join(format!("jhotpot-test-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
-        for (format, magic) in [(Format::Png, &b"\x89PNG"[..]), (Format::Pdf, &b"%PDF"[..])] {
+        for (format, magic) in [
+            (Format::Png, &b"\x89PNG"[..]),
+            (Format::Pdf(Paper::A4), &b"%PDF"[..]),
+        ] {
             let path = directory.join("out").with_extension(format.extension());
             save(&frame, 2.0, format, &path).unwrap();
             let bytes = std::fs::read(&path).unwrap();
@@ -210,6 +292,42 @@ mod tests {
         assert!(png_data(&frame, 2.0).unwrap().starts_with(b"\x89PNG"));
         let missing = directory.join("missing/out.png");
         assert!(save(&frame, 2.0, Format::Png, &missing).is_err());
+
+        // Saving twice in the same second must not replace the first file.
+        let first = save_to_folder(&frame, 2.0, Format::Png, &directory.join("new")).unwrap();
+        let second = save_to_folder(&frame, 2.0, Format::Png, &directory.join("new")).unwrap();
+        assert_ne!(first, second);
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn free_path_counts_up() {
+        let directory = std::env::temp_dir().join(format!("jhotpot-free-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        assert_eq!(free_path(&directory, "a", "png"), directory.join("a.png"));
+        std::fs::write(directory.join("a.png"), "").unwrap();
+        std::fs::write(directory.join("a 2.png"), "").unwrap();
+        assert_eq!(free_path(&directory, "a", "png"), directory.join("a 3.png"));
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn long_page_keeps_the_proportions_within_the_limit() {
+        let size = Paper::Long.size(&page(100, 1000, |_| false));
+        assert!((size.height / size.width - 10.0).abs() < 1e-6);
+        assert_eq!(size.width, 595.276);
+        let size = Paper::Long.size(&page(100, 10_000, |_| false));
+        assert!((size.height / size.width - 100.0).abs() < 1e-6);
+        assert!(size.height <= 14_400.0 + 1e-6);
+    }
+
+    #[test]
+    fn default_name_has_the_documented_shape() {
+        let name = default_name();
+        let shape: String = name
+            .chars()
+            .map(|c| if c.is_ascii_digit() { '0' } else { c })
+            .collect();
+        assert_eq!(shape, "Jhotpot 0000-00-00 at 00.00.00");
     }
 }

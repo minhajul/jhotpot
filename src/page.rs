@@ -1,6 +1,7 @@
 //! Captures an entire page: scroll, wait, take a picture, join, repeat. Runs on a worker thread.
 
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -139,6 +140,8 @@ struct Page<'a> {
     camera: Camera,
     crop: PixelRect,
     stop: &'a AtomicBool,
+    /// Give the page more time to load.
+    slow: bool,
 }
 
 impl Page<'_> {
@@ -149,18 +152,28 @@ impl Page<'_> {
     /// Captures until two pictures in a row are the same. If `before` is given, it first waits a
     /// moment for the view to become different from it.
     fn settled(&self, before: Option<&Frame>) -> Result<Frame, CaptureError> {
-        const REACT: Duration = Duration::from_millis(500);
-        const GIVE_UP: Duration = Duration::from_millis(2000);
+        // How long to wait for a reaction, how long nothing may change, and when to give up.
+        let (react, quiet, give_up) = if self.slow {
+            (1500, 700, 6000)
+        } else {
+            (500, 0, 2000)
+        };
         let start = Instant::now();
+        let mut last_change = start;
         let mut last: Option<Frame> = None;
         loop {
             sleep(Duration::from_millis(60));
             let now = self.camera.take(Some(self.crop))?;
             let same = |other: &Frame| looks_same(other, &now, self.scrollbar());
-            let reacted = start.elapsed() > REACT || !before.is_some_and(same);
+            let reacted =
+                start.elapsed() > Duration::from_millis(react) || !before.is_some_and(same);
             let steady = last.as_ref().is_some_and(same);
-            if (reacted && steady) || start.elapsed() > GIVE_UP || self.stop.load(Ordering::Relaxed)
-            {
+            if !steady {
+                last_change = Instant::now();
+            }
+            let steady = steady && last_change.elapsed() >= Duration::from_millis(quiet);
+            let give_up = start.elapsed() > Duration::from_millis(give_up);
+            if (reacted && steady) || give_up || self.stop.load(Ordering::Relaxed) {
                 return Ok(now);
             }
             last = Some(now);
@@ -169,7 +182,7 @@ impl Page<'_> {
 }
 
 /// Part of the window's picture that shows `area`.
-fn crop_for(camera: &Camera, window: &Window, area: CGRect) -> Result<PixelRect, CaptureError> {
+pub fn crop_for(camera: &Camera, window: &Window, area: CGRect) -> Result<PixelRect, CaptureError> {
     let px = |v: f64, max: usize| ((v * camera.scale).round() as usize).min(max);
     let (min, max, origin) = (area.min(), area.max(), window.bounds.origin);
     let (x, y) = (
@@ -198,6 +211,7 @@ pub fn capture(
     area: CGRect,
     panel: CGRect,
     stop: &AtomicBool,
+    slow: bool,
     progress: &dyn Fn(Progress),
 ) -> Result<Option<Shot>, CaptureError> {
     let stopped = || stop.load(Ordering::Relaxed);
@@ -205,7 +219,12 @@ pub fn capture(
     let camera = Camera::window(window.id)?.without_child_windows();
     let scale = camera.scale;
     let crop = crop_for(&camera, window, area)?;
-    let page = Page { camera, crop, stop };
+    let page = Page {
+        camera,
+        crop,
+        stop,
+        slow,
+    };
     let mut scroller = Scroller::new(area, window.bounds);
     // Usually the middle works. If it is over something that does not scroll the page, such as a
     // map or an inner list, try closer to the sides.
@@ -315,7 +334,11 @@ pub fn capture(
         messages.push("The height of a blank or repeating part is estimated.");
     }
     let note = (!messages.is_empty()).then(|| messages.join(" "));
-    Ok(stitcher.finish().map(|frame| Shot { frame, scale, note }))
+    Ok(stitcher.finish().map(|frame| Shot {
+        frame: Arc::new(frame),
+        scale,
+        note,
+    }))
 }
 
 /// Scrolling is only safe while the window is where we left it, with nothing on top.

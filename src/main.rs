@@ -11,6 +11,7 @@ mod overlay;
 mod page;
 mod permissions;
 mod preview;
+mod settings;
 mod stitch;
 mod target;
 mod threads;
@@ -27,7 +28,7 @@ use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
     NSApplicationTerminateReply, NSBeep, NSEventModifierFlags, NSImage, NSMenu, NSMenuItem,
-    NSSquareStatusItemLength, NSStatusBar, NSStatusItem, NSWorkspace,
+    NSSquareStatusItemLength, NSStatusBar, NSStatusItem, NSWindow, NSWorkspace,
 };
 use objc2_core_foundation::CGRect;
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString, ns_string};
@@ -37,6 +38,7 @@ use hotkeys::{ENTIRE_PAGE, ESCAPE, HotKey, SELECTION, Shortcut, VISIBLE_PART};
 use overlay::{Overlay, ProgressPanel, Selection};
 use page::Progress;
 use permissions::{Permission, show_error};
+use settings::{After, Settings};
 use target::Window;
 use threads::{on_main, run_in_background};
 
@@ -50,8 +52,8 @@ const MENU: [(&str, &Shortcut); 3] = [
 #[derive(Default)]
 struct App {
     delegate: Option<Retained<Delegate>>,
-    /// Kept alive for as long as the app runs.
-    _status_item: Option<Retained<NSStatusItem>>,
+    status_item: Option<Retained<NSStatusItem>>,
+    /// Kept registered for as long as the app runs.
     _hot_keys: Vec<HotKey>,
     /// The capture in progress, from its start until its result is shown.
     capture: Option<Capture>,
@@ -66,6 +68,8 @@ struct Capture {
     _escape: Option<HotKey>,
     overlay: Option<Overlay>,
     panel: Option<ProgressPanel>,
+    /// Our own windows that were taken off screen to not be in the way.
+    hidden: Vec<Retained<NSWindow>>,
 }
 
 thread_local! {
@@ -108,6 +112,11 @@ define_class!(
         #[unsafe(method(capture:))]
         fn capture(&self, item: &NSMenuItem) {
             shortcut_pressed(item.tag() as u32);
+        }
+
+        #[unsafe(method(showSettings:))]
+        fn show_settings(&self, _: Option<&AnyObject>) {
+            settings::show(self.mtm());
         }
 
         #[unsafe(method(stopCapture:))]
@@ -154,27 +163,59 @@ fn set_up(mtm: MainThreadMarker, delegate: &Delegate) {
         menu.addItem(&item);
     }
     menu.addItem(&NSMenuItem::separatorItem(mtm));
+    let item = menu_item(mtm, "Settings…", sel!(showSettings:), ",");
+    // SAFETY: the delegate implements `showSettings:` and lives as long as the app.
+    unsafe { item.setTarget(Some(delegate)) };
+    menu.addItem(&item);
     menu.addItem(&menu_item(mtm, "Quit Jhotpot", sel!(terminate:), "q"));
 
     let status_item = NSStatusBar::systemStatusBar().statusItemWithLength(NSSquareStatusItemLength);
-    if let Some(button) = status_item.button(mtm) {
-        let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-            ns_string!("camera.viewfinder"),
-            Some(ns_string!("Jhotpot")),
-        );
-        match image {
-            Some(image) => {
-                image.setTemplate(true);
-                button.setImage(Some(&image));
-            }
-            None => button.setTitle(ns_string!("J")),
-        }
-    }
     status_item.setMenu(Some(&menu));
     app(|a| {
-        a._status_item = Some(status_item);
+        a.status_item = Some(status_item);
         a._hot_keys = hot_keys;
     });
+    set_icon(mtm, "camera.viewfinder");
+    NSApplication::sharedApplication(mtm).setMainMenu(Some(&edit_menu(mtm)));
+}
+
+/// Shows a symbol in the menu bar.
+fn set_icon(mtm: MainThreadMarker, symbol: &str) {
+    let status_item = app(|a| a.status_item.clone());
+    let Some(button) = status_item.and_then(|item| item.button(mtm)) else {
+        return;
+    };
+    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str(symbol),
+        Some(ns_string!("Jhotpot")),
+    );
+    match image {
+        Some(image) => {
+            image.setTemplate(true);
+            button.setImage(Some(&image));
+        }
+        None => button.setTitle(ns_string!("J")),
+    }
+}
+
+/// Never visible, because the app has no menu bar of its own, but it makes the usual shortcuts
+/// work in text fields and windows.
+fn edit_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
+    let edit = NSMenu::new(mtm);
+    for (title, action, key) in [
+        ("Cut", sel!(cut:), "x"),
+        ("Copy", sel!(copy:), "c"),
+        ("Paste", sel!(paste:), "v"),
+        ("Select All", sel!(selectAll:), "a"),
+        ("Close", sel!(performClose:), "w"),
+    ] {
+        edit.addItem(&menu_item(mtm, title, action, key));
+    }
+    let item = NSMenuItem::new(mtm);
+    item.setSubmenu(Some(&edit));
+    let menu = NSMenu::new(mtm);
+    menu.addItem(&item);
+    menu
 }
 
 fn menu_item(
@@ -183,8 +224,8 @@ fn menu_item(
     action: objc2::runtime::Sel,
     key: &str,
 ) -> Retained<NSMenuItem> {
-    // SAFETY: the actions used are implemented by their target or, for `terminate:`, by the
-    // application.
+    // SAFETY: the actions used are implemented by their target or, for the standard ones, by the
+    // application, its windows and its text fields.
     unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
             NSMenuItem::alloc(mtm),
@@ -234,9 +275,24 @@ fn capture_visible(mtm: MainThreadMarker) {
     let Some(window) = active_window(mtm) else {
         return;
     };
+    let only_page = Settings::load().only_page && target::is_browser(&window);
+    if only_page && !Permission::Accessibility.ensure(mtm) {
+        return;
+    }
     app(|a| a.capture = Some(Capture::default()));
     run_in_background(move || {
-        let result = Camera::window(window.id).and_then(|camera| camera.shot());
+        let result = Camera::window(window.id).and_then(|camera| {
+            if !only_page {
+                return camera.shot(None);
+            }
+            let crop = target::find_web_page(&window)
+                .and_then(|area| page::crop_for(&camera, &window, area).ok());
+            let mut shot = camera.shot(crop)?;
+            if crop.is_none() {
+                shot.note = Some("The page was not found, so this is the whole window.".into());
+            }
+            Ok(shot)
+        });
         on_main(move |mtm| finish(mtm, result.map(Some)));
     });
 }
@@ -251,7 +307,7 @@ fn capture_selection(mtm: MainThreadMarker) {
         run_in_background(move || {
             // The overlay is excluded anyway; this lets the screen redraw without it.
             thread::sleep(Duration::from_millis(50));
-            let result = Camera::display(display, local).and_then(|camera| camera.shot());
+            let result = Camera::display(display, local).and_then(|camera| camera.shot(None));
             on_main(move |mtm| finish(mtm, result.map(Some)));
         });
     });
@@ -298,6 +354,7 @@ fn scroll_page(mtm: MainThreadMarker, window: Window, area: CGRect) {
             capture.panel = Some(panel);
         }
     });
+    let slow = Settings::load().slow_pages;
     run_in_background(move || {
         let progress = |progress| {
             let text = match progress {
@@ -313,33 +370,79 @@ fn scroll_page(mtm: MainThreadMarker, window: Window, area: CGRect) {
                 });
             });
         };
-        let result = page::capture(&window, area, panel_frame, &stop, &progress);
+        let result = page::capture(&window, area, panel_frame, &stop, slow, &progress);
         on_main(move |mtm| finish(mtm, result));
     });
 }
 
-/// Starts a capture that can be cancelled and must not have our previews in the way.
+/// Starts a capture that can be cancelled and must not have our windows in the way.
 fn begin() {
+    let mut hidden = preview::windows();
+    hidden.extend(settings::window());
+    hidden.retain(|window| window.isVisible());
+    for window in &hidden {
+        window.orderOut(None);
+    }
     let capture = Capture {
         _escape: HotKey::register(&ESCAPE),
+        hidden,
         ..Default::default()
     };
     app(|a| a.capture = Some(capture));
-    preview::set_all_hidden(true);
 }
 
 /// Ends any capture: cleans up, then shows the picture or what went wrong.
 fn finish(mtm: MainThreadMarker, result: Result<Option<Shot>, CaptureError>) {
     let capture = app(|a| a.capture.take());
-    // Outside the borrow, because it removes windows.
+    // Outside the borrow, because it shows and removes windows.
+    for window in capture.iter().flat_map(|c| &c.hidden) {
+        window.orderFrontRegardless();
+    }
     drop(capture);
-    preview::set_all_hidden(false);
     match result {
-        Ok(Some(shot)) => preview::show(mtm, shot),
+        Ok(Some(shot)) => deliver(mtm, shot),
         Ok(None) => {}
         Err(CaptureError::NotPermitted) => Permission::ScreenRecording.explain(mtm),
         Err(CaptureError::Failed(message)) => show_error(mtm, "The capture failed", &message),
     }
+}
+
+/// Does what the user chose for finished captures.
+fn deliver(mtm: MainThreadMarker, mut shot: Shot) {
+    let settings = Settings::load();
+    // Never keep a problem with the capture to ourselves.
+    if settings.after == After::Preview || shot.note.is_some() {
+        return preview::show(mtm, shot);
+    }
+    run_in_background(move || {
+        let (frame, scale) = (&shot.frame, shot.scale);
+        let saved = match settings.after {
+            After::Save => {
+                export::save_to_folder(frame, scale, settings.format(), &settings.folder)
+                    .map(|_| None)
+            }
+            _ => export::png_data(frame, scale).map(Some),
+        };
+        on_main(move |mtm| {
+            match saved.and_then(|data| data.map_or(Ok(()), export::copy_to_clipboard)) {
+                Ok(()) => confirm_with_icon(mtm),
+                Err(message) => {
+                    // The picture is not lost: it can still be saved from the preview.
+                    shot.note = Some(message);
+                    preview::show(mtm, shot);
+                }
+            }
+        });
+    });
+}
+
+/// Shows a check mark in the menu bar for a moment, when nothing else tells that it worked.
+fn confirm_with_icon(mtm: MainThreadMarker) {
+    set_icon(mtm, "checkmark");
+    thread::spawn(|| {
+        thread::sleep(Duration::from_millis(1500));
+        on_main(|mtm| set_icon(mtm, "camera.viewfinder"));
+    });
 }
 
 fn stop_flag() -> Option<Arc<AtomicBool>> {

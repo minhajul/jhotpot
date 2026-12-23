@@ -12,21 +12,18 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_clas
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSColor, NSEventModifierFlags,
     NSFontWeightRegular, NSImage, NSImageSymbolConfiguration, NSLineBreakMode, NSModalResponse,
-    NSModalResponseOK, NSPasteboard, NSPasteboardTypePNG, NSSavePanel, NSScreen, NSScrollView,
-    NSSegmentSwitchTracking, NSSegmentedControl, NSTextField, NSView, NSWindow, NSWindowDelegate,
-    NSWindowStyleMask,
+    NSModalResponseOK, NSSavePanel, NSScreen, NSScrollView, NSSegmentSwitchTracking,
+    NSSegmentedControl, NSTextField, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{
-    NSArray, NSData, NSDate, NSDateFormatter, NSLocale, NSNotification, NSObject, NSObjectProtocol,
-    NSString, ns_string,
-};
+use objc2_foundation::{NSArray, NSNotification, NSObject, NSObjectProtocol, NSString, ns_string};
 use objc2_uniform_type_identifiers::UTType;
 
 use crate::capture::Shot;
 use crate::drawing::{self, Color, Mark, PictureView, Style, Tool};
 use crate::export::{self, Format};
 use crate::permissions::{activate, confirm, show_error};
+use crate::settings::Settings;
 use crate::stitch::Frame;
 use crate::threads::{on_main, run_in_background};
 
@@ -77,11 +74,9 @@ pub fn show(mtm: MainThreadMarker, shot: Shot) {
     window.orderFrontRegardless();
 }
 
-/// Takes the previews off screen while something else is captured, or brings those back.
-pub fn set_all_hidden(hidden: bool) {
-    for preview in OPEN.with_borrow(Vec::clone) {
-        preview.set_hidden(hidden);
-    }
+/// The windows of all open previews.
+pub fn windows() -> Vec<Retained<NSWindow>> {
+    OPEN.with_borrow(|open| open.iter().map(|p| p.ivars().window.clone()).collect())
 }
 
 struct PreviewIvars {
@@ -96,8 +91,6 @@ struct PreviewIvars {
     exported: Cell<usize>,
     /// An export is running or its dialog is open.
     busy: Cell<bool>,
-    /// Taken off screen for a capture.
-    hidden: Cell<bool>,
 }
 
 define_class!(
@@ -144,7 +137,7 @@ define_class!(
 
         #[unsafe(method(savePdf:))]
         fn save_pdf(&self, _: Option<&AnyObject>) {
-            self.save(Format::Pdf);
+            self.save(Format::Pdf(Settings::load().paper));
         }
 
         #[unsafe(method(closePreview:))]
@@ -187,7 +180,6 @@ define_class!(
 impl Preview {
     fn new(mtm: MainThreadMarker, shot: Shot) -> Retained<Self> {
         let Shot { frame, scale, note } = shot;
-        let frame = Arc::new(frame);
         let picture = CGSize::new(frame.width as f64 / scale, frame.height as f64 / scale);
         let screen =
             NSScreen::mainScreen(mtm).map_or(CGSize::new(1280.0, 800.0), |s| s.visibleFrame().size);
@@ -238,7 +230,6 @@ impl Preview {
             width: Cell::new(width),
             exported: Cell::new(0),
             busy: Cell::new(false),
-            hidden: Cell::new(false),
         });
         // SAFETY: the designated initializer of NSObject.
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -366,16 +357,6 @@ impl Preview {
         }
     }
 
-    fn set_hidden(&self, hidden: bool) {
-        let window = &self.ivars().window;
-        if hidden && window.isVisible() {
-            window.orderOut(None);
-            self.ivars().hidden.set(true);
-        } else if !hidden && self.ivars().hidden.replace(false) {
-            window.orderFrontRegardless();
-        }
-    }
-
     fn set_status(&self, text: &str) {
         let text = NSString::from_str(text);
         self.ivars().status.setStringValue(&text);
@@ -405,16 +386,9 @@ impl Preview {
                 .picture()
                 .and_then(|frame| export::png_data(&frame, export.scale));
             on_main(move |mtm| {
-                let result = data.and_then(|data| {
-                    let pasteboard = NSPasteboard::generalPasteboard();
-                    pasteboard.clearContents();
-                    // SAFETY: the type is a constant string.
-                    let kind = unsafe { NSPasteboardTypePNG };
-                    pasteboard
-                        .setData_forType(Some(&NSData::from_vec(data)), kind)
-                        .then(|| "Copied.".to_string())
-                        .ok_or("The clipboard did not accept the image.".to_string())
-                });
+                let result = data
+                    .and_then(export::copy_to_clipboard)
+                    .map(|()| "Copied.".to_string());
                 export.finish(mtm, result);
             });
         });
@@ -425,7 +399,7 @@ impl Preview {
             return;
         }
         let panel = NSSavePanel::savePanel(self.mtm());
-        let name = format!("{}.{}", default_name(), format.extension());
+        let name = format!("{}.{}", export::default_name(), format.extension());
         panel.setNameFieldStringValue(&NSString::from_str(&name));
         let extension = NSString::from_str(format.extension());
         if let Some(kind) = UTType::typeWithFilenameExtension(&extension) {
@@ -448,10 +422,7 @@ impl Preview {
                 let saved = export
                     .picture()
                     .and_then(|frame| export::save(&frame, export.scale, format, path));
-                let result = saved.map(|()| {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    format!("Saved “{name}”.")
-                });
+                let result = saved.map(|()| format!("Saved “{}”.", export::file_name(path)));
                 on_main(move |mtm| export.finish(mtm, result));
             });
         });
@@ -578,28 +549,4 @@ fn circle(name: &str, configuration: &NSImageSymbolConfiguration) -> Retained<NS
     image
         .imageWithSymbolConfiguration(configuration)
         .unwrap_or(image)
-}
-
-/// For example `Jhotpot 2026-12-23 at 11.47.00`.
-fn default_name() -> String {
-    let formatter = NSDateFormatter::new();
-    // A fixed locale, so the digits and calendar do not depend on the user's settings.
-    formatter.setLocale(Some(&NSLocale::localeWithLocaleIdentifier(ns_string!(
-        "en_US_POSIX"
-    ))));
-    formatter.setDateFormat(Some(ns_string!("'Jhotpot' yyyy-MM-dd 'at' HH.mm.ss")));
-    formatter.stringFromDate(&NSDate::now()).to_string()
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn default_name_has_the_documented_shape() {
-        let name = super::default_name();
-        let shape: String = name
-            .chars()
-            .map(|c| if c.is_ascii_digit() { '0' } else { c })
-            .collect();
-        assert_eq!(shape, "Jhotpot 0000-00-00 at 00.00.00");
-    }
 }
