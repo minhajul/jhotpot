@@ -1,77 +1,129 @@
 # Jhotpot
 
-A very small macOS menu bar app for screenshots, written in Rust with Apple's own frameworks.
+A very small macOS menu bar app for screenshots: a window, a selection, or an entire scrolling page
+joined into one tall image.
 
-| Menu item            | Shortcut    | What it does                                              |
-| -------------------- | ----------- | --------------------------------------------------------- |
-| Capture Entire Page  | Shift+Cmd+1 | Scrolls the active window from top to bottom and joins it |
-| Capture Visible Part | Shift+Cmd+2 | Captures the active window once                           |
-| Capture Selection    | Shift+Cmd+6 | Captures a rectangle that you drag                        |
+- **Small:** a binary of about 0.5 MB that uses practically no CPU when idle.
+- **Native:** written in Rust on Apple's own frameworks. No web view, no GUI toolkit.
+- **Private:** no network access, analytics or auto-update.
 
-Every capture opens in a preview window: Copy (Cmd+C), Save PNG (Cmd+S), Save PDF, Close (Esc).
-PDFs are split into A4 pages, cut between lines of text where possible.
+Jhotpot is new. The code that joins pages is well tested with generated images, but the app has not
+been tried with many real apps and websites yet. Bug reports are welcome.
 
-While an entire page is captured, a small panel shows the progress. Press Stop or Esc to end early
-and keep what was captured. Leave the window alone until it is done.
+## Install
 
-Jhotpot does not use the network.
+There are no ready-made downloads yet, so you build it yourself. You need:
 
-## Build and run
-
-You need macOS 14 or later, [Rust](https://rustup.rs) and the Xcode Command Line Tools
-(`xcode-select --install`).
+- macOS 14 or later
+- [Rust](https://rustup.rs)
+- the Xcode Command Line Tools: `xcode-select --install`
 
 ```sh
+git clone https://github.com/minhajul/jhotpot.git
+cd jhotpot
 ./build.sh
 open dist/Jhotpot.app
 ```
 
-To sign with your own certificate: `SIGN_IDENTITY="Apple Development: …" ./build.sh`
+To keep it, move `dist/Jhotpot.app` to your Applications folder. The app has no Dock icon; look for
+the camera viewfinder in the menu bar.
 
-Tests: `cargo test`
+## Use
+
+| Menu item            | Shortcut    | What it captures                                    |
+| -------------------- | ----------- | --------------------------------------------------- |
+| Capture Entire Page  | Shift+Cmd+1 | The page in the active window, from top to bottom   |
+| Capture Visible Part | Shift+Cmd+2 | The active window as it is now                      |
+| Capture Selection    | Shift+Cmd+6 | A rectangle that you drag; Esc cancels              |
+
+Each capture opens in a preview window:
+
+| Button   | Shortcut |                                                               |
+| -------- | -------- | ------------------------------------------------------------- |
+| Copy     | Cmd+C    | Puts the image on the clipboard                               |
+| Save PNG | Cmd+S    | Saves at full resolution                                      |
+| Save PDF |          | Splits into A4 pages, cut between lines of text if possible   |
+| Close    | Esc      |                                                               |
+
+**Entire pages:** Jhotpot scrolls the page for you, so leave the window alone until it is done. A
+small panel shows the progress. Press Stop or Esc to end early and keep what was captured. If
+Jhotpot cannot find the part that scrolls, it asks you to drag a rectangle over it.
 
 ## Permissions
 
-macOS asks for these when they are first needed. They are under System Settings > Privacy & Security.
+macOS asks for these when they are first needed. You find them in System Settings > Privacy &
+Security.
 
-- **Screen & System Audio Recording**, for every capture. Quit and reopen Jhotpot after turning it on.
-- **Accessibility**, only for entire pages, to find the scrollable area and scroll it.
+| Permission                      | Needed for        | Why                                     |
+| ------------------------------- | ----------------- | --------------------------------------- |
+| Screen & System Audio Recording | Every capture     | To take the picture; no audio is used   |
+| Accessibility                   | Entire pages only | To find the scrollable area and scroll  |
 
-Without `SIGN_IDENTITY` the app is signed ad hoc. macOS then sees every rebuild as a different app and
-can ask for the permissions again, even though the switches still look on. If that happens, reset them
-and grant them again:
+Quit and reopen Jhotpot after turning on screen recording.
+
+### macOS keeps asking after a rebuild
+
+By default the app is signed ad hoc. macOS then sees every rebuild as a different app and can ask for
+the permissions again, even though the switches still look on. Reset them and grant them again:
 
 ```sh
 tccutil reset ScreenCapture com.jhotpot.app
 tccutil reset Accessibility com.jhotpot.app
 ```
 
+To avoid this, sign with your own certificate:
+
+```sh
+SIGN_IDENTITY="Apple Development: …" ./build.sh
+```
+
 ## Limitations
 
-- Entire pages stop at 40,000 pixels high. A capture that size can use over 1 GB of memory for a
-  moment.
-- A page can only be joined where its content overlaps. Pages that change all the time (video,
-  animation) or that react to scrolling in unusual ways can end early. The preview then says so and
-  shows the part that is correct.
-- A sidebar that stays in place while the page scrolls is repeated or cut. The preview mentions it.
-- In long blank or perfectly repeating parts, the height is based on the scroll distance. The preview
-  mentions this too.
+The preview tells you when a capture ended early or when part of it may be off.
+
+- Entire pages stop at 40,000 pixels high. A capture that size can briefly use over 1 GB of memory.
+- Pages that change all the time (video, animation) or react to scrolling in unusual ways can end
+  early.
+- A sidebar that stays in place while the page scrolls is repeated or cut.
+- In long blank or repeating parts, the height is estimated from the scroll distance. In rare cases
+  repeating rows, such as a table of identical lines, can be joined at the wrong row without a
+  warning.
 - Scrollbars that are visible during the capture are part of the picture.
 - Only vertical scrolling is captured.
-- The mouse pointer is moved briefly for every scroll and put back afterwards.
+- The pointer is moved briefly for every scroll and put back afterwards.
 - Colours are converted to sRGB.
 
-## Code
+## How entire pages work
 
-| File                 | Purpose                                                       |
-| -------------------- | ------------------------------------------------------------- |
-| `src/main.rs`        | Start, menu, and the flow of each capture                     |
-| `src/hotkeys.rs`     | Shortcuts (change them at the top of this file)               |
-| `src/permissions.rs` | Permission checks and alerts                                  |
-| `src/target.rs`      | Finds the active window and its scrollable area               |
-| `src/capture.rs`     | ScreenCaptureKit                                              |
-| `src/page.rs`        | Scroll, wait, capture, repeat                                 |
-| `src/stitch.rs`      | Joins the frames; pure Rust without macOS dependencies        |
-| `src/overlay.rs`     | Selection overlay and progress panel                          |
-| `src/preview.rs`     | Preview window                                                |
-| `src/export.rs`      | PNG and PDF                                                   |
+1. Find the main scrollable area with the Accessibility API and scroll to the top.
+2. Capture, scroll by about 70% of the visible height, and wait for the page to settle.
+3. Compare the new picture with the last one, row by row, to measure how far the page really moved.
+   The requested distance is only a hint.
+4. Join the two inside the rows that match. A sticky header or footer never matches there, so it
+   appears only once. If there is no reliable match, try once more with a larger overlap, then stop.
+5. Repeat until scrolling no longer changes anything.
+
+## Development
+
+```sh
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+```
+
+| File                 | Purpose                                                |
+| -------------------- | ------------------------------------------------------ |
+| `src/main.rs`        | Start, menu, and the flow of each capture              |
+| `src/hotkeys.rs`     | Shortcuts; change them at the top of this file         |
+| `src/permissions.rs` | Permission checks and alerts                           |
+| `src/target.rs`      | Finds the active window and its scrollable area        |
+| `src/capture.rs`     | Takes pictures with ScreenCaptureKit                   |
+| `src/page.rs`        | Scroll, wait, capture, repeat                          |
+| `src/stitch.rs`      | Joins the pictures; pure Rust, no macOS dependencies   |
+| `src/overlay.rs`     | Selection overlay and progress panel                   |
+| `src/preview.rs`     | Preview window                                         |
+| `src/export.rs`      | PNG and PDF                                            |
+
+## License
+
+[MIT](LICENSE)
