@@ -28,6 +28,7 @@ pub struct Sheet {
 }
 
 impl Sheet {
+    /// Every sheet has the same heading: the symbol, a short title, and about two lines of `intro`.
     pub fn new(mtm: MainThreadMarker, title: &str, intro: &str) -> Self {
         let size = CGSize::new(WIDTH, 0.0);
         let page = Card::new(mtm, size, &NSColor::windowBackgroundColor(), 0.0);
@@ -39,11 +40,9 @@ impl Sheet {
         let text = NSColor::labelColor();
         sheet.add(&look::label(mtm, title, 22.0, look::bold(), &text), 0.0);
         sheet.space(34.0);
-        if !intro.is_empty() {
-            let intro = sheet.paragraph(intro, 13.0, INNER);
-            sheet.add(&intro, 0.0);
-            sheet.space(intro.frame().size.height + 12.0);
-        }
+        let intro = sheet.paragraph(intro, 13.0, INNER);
+        sheet.add(&intro, 0.0);
+        sheet.space(intro.frame().size.height + 12.0);
         sheet.space(8.0);
         sheet
     }

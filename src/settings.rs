@@ -265,7 +265,12 @@ impl Controller {
         // SAFETY: the designated initializer of NSObject.
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         let settings = Settings::load();
-        let mut sheet = Sheet::new(mtm, "Settings", "");
+        let mut sheet = Sheet::new(
+            mtm,
+            "Settings",
+            "Choose what happens to a finished capture, and how windows and pages are captured. \
+             Changes apply right away.",
+        );
 
         let after = this.popup(
             &After::ALL.map(|c| c.1),

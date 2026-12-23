@@ -157,7 +157,7 @@ impl Controller {
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         let mut sheet = Sheet::new(
             mtm,
-            "The whole page, in one screenshot.",
+            "Permissions and Shortcuts",
             "macOS asks for your permission before an app may see or scroll other apps. \
              Pictures stay on this Mac: Jhotpot never uses the network.",
         );
