@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect};
 use objc2_core_graphics::{
-    CGAssociateMouseAndMouseCursorPosition, CGEvent, CGEventSource, CGEventSourceStateID,
-    CGEventTapLocation, CGEventType, CGMouseButton, CGScrollEventUnit, CGWarpMouseCursorPosition,
+    CGAssociateMouseAndMouseCursorPosition, CGEvent, CGEventFlags, CGEventSource,
+    CGEventSourceStateID, CGEventTapLocation, CGEventType, CGMouseButton, CGScrollEventUnit,
+    CGWarpMouseCursorPosition,
 };
 
 use crate::capture::{Camera, CaptureError, PixelRect, Shot};
@@ -136,6 +137,9 @@ impl Scroller {
                 0,
             );
             CGEvent::set_location(event.as_deref(), aim);
+            // The keys of the shortcut may still be down, and Cmd or Shift change what scrolling
+            // does.
+            CGEvent::set_flags(event.as_deref(), CGEventFlags::empty());
             CGEvent::post(CGEventTapLocation::SessionEventTap, event.as_deref());
             left -= part;
             sleep(Duration::from_millis(3));
@@ -237,9 +241,9 @@ pub fn capture(
     let mut aim = 0;
 
     let mut view = page.settled(None)?;
-    // One big scroll is enough for most apps, but some limit the distance per event or load more
-    // content at the top.
-    for _ in 0..15 {
+    // One big scroll is enough for most apps, but some limit the distance per event. Do not go on
+    // for long: chats load older content forever, and animated pages never look the same.
+    for _ in 0..4 {
         if control.stopped() {
             return Ok(None);
         }

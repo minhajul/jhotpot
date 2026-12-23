@@ -93,6 +93,8 @@ pub struct PreviewIvars {
     status: OnceCell<Retained<NSTextField>>,
     /// An export is running or its dialog is open.
     busy: Cell<bool>,
+    /// Taken off screen for a capture.
+    hidden: Cell<bool>,
 }
 
 define_class!(
@@ -153,6 +155,7 @@ impl Preview {
             window: OnceCell::new(),
             status: OnceCell::new(),
             busy: Cell::new(false),
+            hidden: Cell::new(false),
         });
         // SAFETY: the designated initializer of NSObject.
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -262,10 +265,12 @@ impl Preview {
 
     /// Takes the window off screen while something else is captured.
     pub fn set_hidden(&self, hidden: bool) {
-        match self.window() {
-            Some(window) if hidden => window.orderOut(None),
-            Some(window) => window.orderFrontRegardless(),
-            None => {}
+        let Some(window) = self.window() else { return };
+        if hidden && window.isVisible() {
+            window.orderOut(None);
+            self.ivars().hidden.set(true);
+        } else if !hidden && self.ivars().hidden.replace(false) {
+            window.orderFrontRegardless();
         }
     }
 

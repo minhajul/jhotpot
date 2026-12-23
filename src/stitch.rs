@@ -598,8 +598,9 @@ impl Stitcher {
     }
 
     /// The finished image, or `None` if no frame was added.
-    pub fn finish(self) -> Option<Frame> {
+    pub fn finish(mut self) -> Option<Frame> {
         let height = self.height();
+        self.out.shrink_to_fit();
         let (prev, _) = self.prev?;
         Some(Frame {
             width: prev.width,

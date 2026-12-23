@@ -24,8 +24,8 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSBeep,
-    NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSSquareStatusItemLength, NSStatusBar,
-    NSStatusItem, NSWorkspace,
+    NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSRunningApplication,
+    NSSquareStatusItemLength, NSStatusBar, NSStatusItem, NSWorkspace,
 };
 use objc2_core_foundation::CGRect;
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString, ns_string};
@@ -215,7 +215,7 @@ fn shortcut_pressed(id: u32) {
     });
 }
 
-/// The active window and the bundle identifier of the app in front.
+/// The active window and the bundle identifier of its app.
 fn active_window(mtm: MainThreadMarker) -> Option<(Window, String)> {
     let front = NSWorkspace::sharedWorkspace().frontmostApplication();
     let window = target::active_window(front.as_ref().map(|a| a.processIdentifier()));
@@ -226,8 +226,11 @@ fn active_window(mtm: MainThreadMarker) -> Option<(Window, String)> {
             "Open a window and try again.",
         );
     }
-    let bundle_id = front.and_then(|a| a.bundleIdentifier());
-    Some((window?, bundle_id.map_or(String::new(), |b| b.to_string())))
+    let window = window?;
+    let bundle_id = NSRunningApplication::runningApplicationWithProcessIdentifier(window.pid)
+        .and_then(|a| a.bundleIdentifier())
+        .map_or(String::new(), |b| b.to_string());
+    Some((window, bundle_id))
 }
 
 fn capture_visible(mtm: MainThreadMarker) {
