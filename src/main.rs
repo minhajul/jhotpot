@@ -8,6 +8,7 @@ mod drawing;
 mod export;
 mod hotkeys;
 mod look;
+mod marks;
 mod overlay;
 mod page;
 mod permissions;

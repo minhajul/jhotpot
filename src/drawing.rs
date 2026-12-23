@@ -1,250 +1,26 @@
-//! Drawing on a capture: the marks, how they are painted, and the view the user draws in.
-//!
-//! Marks are kept apart from the picture until it is exported, so undo never loses pixels. The
-//! same code paints them on screen and into the exported picture.
+//! The view that shows a picture and lets the user draw on it and change what was drawn.
 
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::runtime::{NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBezierPath, NSColor, NSControl, NSControlTextEditingDelegate, NSCursor, NSEvent, NSFont,
-    NSFontAttributeName, NSForegroundColorAttributeName, NSGraphicsContext, NSLineCapStyle,
-    NSLineJoinStyle, NSStringDrawing, NSTextField, NSTextFieldDelegate, NSTextView, NSView,
+    NSBezierPath, NSColor, NSControl, NSControlTextEditingDelegate, NSCursor, NSEvent,
+    NSEventModifierFlags, NSFont, NSGraphicsContext, NSTextField, NSTextFieldDelegate, NSTextView,
+    NSView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    CGContext, CGImage, CGRectContainsPoint, CGRectInset, CGRectIntegral, CGRectIntersectsRect,
-    CGRectStandardize, CGRectUnion,
+    CGContext, CGImage, CGRectContainsPoint, CGRectInset, CGRectIntersectsRect, CGRectUnion,
 };
-use objc2_foundation::{NSDictionary, NSNotification, NSString, ns_string};
+use objc2_foundation::{NSNotification, ns_string};
 
-use crate::capture::{bitmap_context, to_image};
-use crate::look::{Color, color};
+use crate::capture::to_image;
+use crate::look::{self, color};
+use crate::marks::{Before, Drawing, Mark, Style, TOOL_KEYS, Tool, constrain};
 use crate::stitch::Frame;
-
-/// Keys for no tool, then for each tool in the order of the variants, and Esc.
-pub const TOOL_KEYS: &str = "varpth\u{1b}";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tool {
-    Arrow,
-    Rectangle,
-    Pen,
-    Text,
-    /// A solid box that replaces what is under it.
-    Hide,
-}
-
-/// What new marks look like.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Style {
-    pub color: Color,
-    /// Line width in points. Text scales with it.
-    pub width: f64,
-}
-
-impl Style {
-    fn font_size(self) -> f64 {
-        10.0 + self.width * 3.0
-    }
-}
-
-/// One thing the user drew, in points from the top left of the picture.
-#[derive(Clone, Debug)]
-pub struct Mark {
-    tool: Tool,
-    style: Style,
-    /// Every point for the pen, start and end for shapes, the top left corner for text.
-    points: Vec<CGPoint>,
-    text: String,
-}
-
-impl Mark {
-    fn new(tool: Tool, style: Style, start: CGPoint) -> Self {
-        Self {
-            tool,
-            style,
-            points: vec![start],
-            text: String::new(),
-        }
-    }
-
-    fn ends(&self) -> (CGPoint, CGPoint) {
-        (self.points[0], self.points[self.points.len() - 1])
-    }
-
-    fn drag_to(&mut self, point: CGPoint) {
-        if self.tool != Tool::Pen {
-            self.points.truncate(1);
-        }
-        self.points.push(point);
-    }
-
-    /// The rectangle between start and end.
-    fn rect(&self) -> CGRect {
-        let (a, b) = self.ends();
-        CGRectStandardize(CGRect::new(a, CGSize::new(b.x - a.x, b.y - a.y)))
-    }
-
-    /// Too small to have been meant. A single dot with the pen is fine.
-    fn is_accidental(&self) -> bool {
-        let size = self.rect().size;
-        match self.tool {
-            Tool::Pen => false,
-            Tool::Text => self.text.trim().is_empty(),
-            Tool::Arrow => size.width.hypot(size.height) < 4.0,
-            Tool::Rectangle | Tool::Hide => size.width < 3.0 || size.height < 3.0,
-        }
-    }
-
-    /// Everything the mark can touch, to know what to redraw.
-    fn bounds(&self) -> CGRect {
-        if self.tool == Tool::Text {
-            let size = with_text(self, |text, attributes| {
-                // SAFETY: the attributes have the documented types.
-                unsafe { text.sizeWithAttributes(Some(attributes)) }
-            });
-            return CGRectInset(CGRect::new(self.points[0], size), -4.0, -4.0);
-        }
-        let all = self.points.iter().fold(self.rect(), |all, &p| {
-            CGRectUnion(all, CGRect::new(p, CGSize::ZERO))
-        });
-        // Enough for half a line and for the head of an arrow.
-        let margin = self.style.width * 4.0 + 12.0;
-        CGRectInset(all, -margin, -margin)
-    }
-
-    /// Paints into the current graphics context, which must have its origin at the top left.
-    fn paint(&self) {
-        color(self.style.color, 1.0).set();
-        let path = NSBezierPath::bezierPath();
-        path.setLineWidth(self.style.width);
-        path.setLineCapStyle(NSLineCapStyle::Round);
-        path.setLineJoinStyle(NSLineJoinStyle::Round);
-        match self.tool {
-            Tool::Text => with_text(self, |text, attributes| {
-                // SAFETY: the attributes have the documented types.
-                unsafe { text.drawAtPoint_withAttributes(self.points[0], Some(attributes)) };
-            }),
-            Tool::Hide => {
-                NSColor::blackColor().set();
-                // Whole points, so no edge pixel is only partly covered.
-                NSBezierPath::bezierPathWithRect(CGRectIntegral(self.rect())).fill();
-            }
-            Tool::Rectangle => {
-                let (min, max) = (self.rect().min(), self.rect().max());
-                path.moveToPoint(min);
-                path.lineToPoint(CGPoint::new(max.x, min.y));
-                path.lineToPoint(max);
-                path.lineToPoint(CGPoint::new(min.x, max.y));
-                path.closePath();
-                path.stroke();
-            }
-            Tool::Pen => {
-                path.moveToPoint(self.points[0]);
-                for &point in &self.points {
-                    path.lineToPoint(point);
-                }
-                path.stroke();
-            }
-            Tool::Arrow => {
-                let (start, tip) = self.ends();
-                let (dx, dy) = (tip.x - start.x, tip.y - start.y);
-                let length = dx.hypot(dy).max(1.0);
-                let (ux, uy) = (dx / length, dy / length);
-                let head = (self.style.width * 3.0 + 8.0).min(length);
-                let neck = CGPoint::new(tip.x - ux * head, tip.y - uy * head);
-                path.moveToPoint(start);
-                path.lineToPoint(neck);
-                path.stroke();
-                let half = head * 0.55;
-                let triangle = NSBezierPath::bezierPath();
-                triangle.moveToPoint(tip);
-                triangle.lineToPoint(CGPoint::new(neck.x - uy * half, neck.y + ux * half));
-                triangle.lineToPoint(CGPoint::new(neck.x + uy * half, neck.y - ux * half));
-                triangle.closePath();
-                triangle.fill();
-            }
-        }
-    }
-}
-
-/// Calls `f` with the text of a mark and the attributes it is drawn with.
-fn with_text<R>(
-    mark: &Mark,
-    f: impl FnOnce(&NSString, &NSDictionary<NSString, AnyObject>) -> R,
-) -> R {
-    let color = color(mark.style.color, 1.0);
-    let font = NSFont::boldSystemFontOfSize(mark.style.font_size());
-    // SAFETY: the keys are constant strings.
-    let keys = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
-    let values: [&AnyObject; 2] = [&font, &color];
-    f(
-        &NSString::from_str(&mark.text),
-        &NSDictionary::from_slices(&keys, &values),
-    )
-}
-
-/// The marks on a picture, with undo and redo.
-#[derive(Default)]
-pub struct Drawing {
-    marks: Vec<Mark>,
-    undone: Vec<Mark>,
-    /// Changes with every edit, to tell whether the marks were exported.
-    revision: usize,
-}
-
-impl Drawing {
-    fn add(&mut self, mark: Mark) {
-        self.marks.push(mark);
-        self.undone.clear();
-        self.revision += 1;
-    }
-
-    /// Returns the mark that disappeared.
-    fn undo(&mut self) -> Option<&Mark> {
-        self.undone.push(self.marks.pop()?);
-        self.revision += 1;
-        self.undone.last()
-    }
-
-    /// Returns the mark that came back.
-    fn redo(&mut self) -> Option<&Mark> {
-        self.marks.push(self.undone.pop()?);
-        self.revision += 1;
-        self.marks.last()
-    }
-}
-
-/// The picture with the marks painted into its pixels. Slow for large pictures, so call it from a
-/// worker thread.
-pub fn flatten(frame: &Arc<Frame>, scale: f64, marks: &[Mark]) -> Result<Arc<Frame>, String> {
-    if marks.is_empty() {
-        return Ok(frame.clone());
-    }
-    let (width, height) = (frame.width, frame.height);
-    let mut data = frame.data.clone();
-    {
-        let context =
-            bitmap_context(&mut data, width, height).ok_or("There is not enough memory.")?;
-        // From pixels at the bottom left to points at the top left.
-        CGContext::translate_ctm(Some(&context), 0.0, height as f64);
-        CGContext::scale_ctm(Some(&context), scale, -scale);
-        let graphics = NSGraphicsContext::graphicsContextWithCGContext_flipped(&context, true);
-        NSGraphicsContext::saveGraphicsState_class();
-        NSGraphicsContext::setCurrentContext(Some(&graphics));
-        marks.iter().for_each(Mark::paint);
-        NSGraphicsContext::restoreGraphicsState_class();
-    }
-    Ok(Arc::new(Frame {
-        width,
-        height,
-        data,
-    }))
-}
 
 /// Draws a whole picture into a view with its origin at the top left.
 pub fn draw_frame(frame: &Arc<Frame>, rect: CGRect) {
@@ -267,16 +43,35 @@ fn draw_image(image: &CGImage, rect: CGRect) {
     CGContext::restore_g_state(context);
 }
 
+/// What the pointer is doing while its button is down.
+enum Drag {
+    New(Mark),
+    /// Moves the selected mark, or one of its handles.
+    Change {
+        handle: Option<usize>,
+        last: CGPoint,
+        before: Before,
+        moved: bool,
+    },
+}
+
+struct Typing {
+    field: Retained<NSTextField>,
+    /// What the text will become. Its text is only filled in at the end.
+    mark: Mark,
+    /// The mark that is being changed, if it is not a new one.
+    index: Option<usize>,
+}
+
 pub struct PictureIvars {
     frame: Arc<Frame>,
     scale: f64,
     tool: Cell<Option<Tool>>,
+    /// For new marks.
     style: Cell<Style>,
     drawing: RefCell<Drawing>,
-    /// The mark being dragged.
-    current: RefCell<Option<Mark>>,
-    /// The text being typed, with the mark it will become.
-    typing: RefCell<Option<(Retained<NSTextField>, Mark)>>,
+    drag: RefCell<Option<Drag>>,
+    typing: RefCell<Option<Typing>>,
 }
 
 define_class!(
@@ -285,7 +80,8 @@ define_class!(
     #[thread_kind = MainThreadOnly]
     #[ivars = PictureIvars]
     #[name = "JhotpotPictureView"]
-    /// Shows a picture and lets the user draw on it.
+    /// Shows a picture and lets the user draw on it. Tells the delegate of its window with
+    /// `drawingChanged:` when the marks or the selection changed.
     pub struct PictureView;
 
     unsafe impl NSObjectProtocol for PictureView {}
@@ -327,29 +123,45 @@ define_class!(
             self.draw_rows(dirty);
             let ivars = self.ivars();
             let drawing = ivars.drawing.borrow();
-            let current = ivars.current.borrow();
-            for mark in drawing.marks.iter().chain(current.as_ref()) {
-                if CGRectIntersectsRect(mark.bounds(), dirty) {
+            let edited = ivars.typing.borrow().as_ref().and_then(|t| t.index);
+            for (i, mark) in drawing.marks().iter().enumerate() {
+                // The text field shows the one that is being changed.
+                if Some(i) != edited && CGRectIntersectsRect(mark.bounds(), dirty) {
                     mark.paint();
                 }
+            }
+            if let Some(Drag::New(mark)) = &*ivars.drag.borrow() {
+                mark.paint();
+            }
+            if edited.is_none() && let Some(mark) = drawing.selected_mark() {
+                self.paint_selection(mark);
             }
         }
 
         #[unsafe(method(resetCursorRects))]
         fn reset_cursor_rects(&self) {
-            match self.ivars().tool.get() {
-                Some(Tool::Text) => {
-                    self.addCursorRect_cursor(self.visibleRect(), &NSCursor::IBeamCursor());
+            let cursor = match self.ivars().tool.get() {
+                Some(Tool::Text) => NSCursor::IBeamCursor(),
+                Some(_) => NSCursor::crosshairCursor(),
+                None => {
+                    // Marks can be moved.
+                    let visible = self.visibleRect();
+                    for mark in self.ivars().drawing.borrow().marks() {
+                        if CGRectIntersectsRect(mark.bounds(), visible) {
+                            self.addCursorRect_cursor(mark.bounds(), &NSCursor::openHandCursor());
+                        }
+                    }
+                    return;
                 }
-                Some(_) => {
-                    self.addCursorRect_cursor(self.visibleRect(), &NSCursor::crosshairCursor());
-                }
-                None => {}
-            }
+            };
+            self.addCursorRect_cursor(self.visibleRect(), &cursor);
         }
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
+            if self.key_for_selection(event) {
+                return;
+            }
             // The preview handles these, as the delegate of the window. The rest scrolls.
             let key = event.charactersIgnoringModifiers();
             let key = key.filter(|key| TOOL_KEYS.contains(&key.to_string().to_lowercase()));
@@ -370,24 +182,70 @@ define_class!(
                 return;
             }
             let ivars = self.ivars();
-            let Some(tool) = ivars.tool.get() else { return };
-            let mark = Mark::new(tool, ivars.style.get(), self.location(event));
+            let (p, slack) = (self.location(event), 6.0 * self.screen_point());
+            let tool = ivars.tool.get();
+
+            // First what is selected: its handles, then the mark itself.
+            let handle = ivars.drawing.borrow().selected_mark().and_then(|mark| {
+                let near = |h: &CGPoint| (h.x - p.x).hypot(h.y - p.y) <= 1.5 * slack;
+                mark.handles().iter().position(near)
+            });
+            if handle.is_some() {
+                return self.start_change(handle, p);
+            }
+            let hit = ivars.drawing.borrow().mark_at(p, slack, tool.is_none());
+            let is_text = |i: usize| ivars.drawing.borrow().marks()[i].tool == Tool::Text;
+            let takes = |i: usize| match tool {
+                None => true,
+                // With a tool in hand, only what is selected gets in the way of a new mark.
+                _ => ivars.drawing.borrow().selected() == Some(i),
+            };
+            if let Some(i) = hit.filter(|&i| {
+                is_text(i) && (event.clickCount() == 2 || tool == Some(Tool::Text) && !takes(i))
+            }) {
+                return self.edit_text(i);
+            }
+            if let Some(i) = hit.filter(|&i| takes(i)) {
+                self.select(Some(i));
+                return self.start_change(None, p);
+            }
+            self.select(None);
+            let Some(tool) = tool else { return };
+            let mark = Mark::new(tool, ivars.style.get(), p);
             if tool == Tool::Text {
-                return self.start_typing(mark);
+                return self.start_typing(mark, None);
             }
             self.setNeedsDisplayInRect(mark.bounds());
-            ivars.current.replace(Some(mark));
+            ivars.drag.replace(Some(Drag::New(mark)));
         }
 
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, event: &NSEvent) {
-            let mut current = self.ivars().current.borrow_mut();
-            let Some(mark) = current.as_mut() else { return };
-            let before = mark.bounds();
-            mark.drag_to(self.location(event));
-            let changed = CGRectUnion(before, mark.bounds());
-            // Scrolling can draw at once, which needs the mark.
-            drop(current);
+            let ivars = self.ivars();
+            let p = self.location(event);
+            let shift = event.modifierFlags().contains(NSEventModifierFlags::Shift);
+            let changed = match &mut *ivars.drag.borrow_mut() {
+                None => return,
+                Some(Drag::New(mark)) => {
+                    let before = mark.bounds();
+                    let start = mark.origin();
+                    mark.drag_to(if shift { constrain(mark.tool, start, p) } else { p });
+                    CGRectUnion(before, mark.bounds())
+                }
+                Some(Drag::Change { handle, last, moved, .. }) => {
+                    let mut drawing = ivars.drawing.borrow_mut();
+                    let Some(index) = drawing.selected() else { return };
+                    let mark = drawing.mark_mut(index);
+                    let before = self.selection_bounds(mark);
+                    match handle {
+                        Some(handle) => *handle = mark.move_handle(*handle, p, shift),
+                        None => mark.move_by(p.x - last.x, p.y - last.y),
+                    }
+                    *last = p;
+                    *moved = true;
+                    CGRectUnion(before, self.selection_bounds(mark))
+                }
+            };
             self.setNeedsDisplayInRect(changed);
             let pointer = self.convertPoint_fromView(event.locationInWindow(), None);
             if !CGRectContainsPoint(self.visibleRect(), pointer) {
@@ -397,12 +255,20 @@ define_class!(
 
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, _: &NSEvent) {
-            let mark = self.ivars().current.take();
-            if let Some(mark) = mark {
-                self.setNeedsDisplayInRect(mark.bounds());
-                if !mark.is_accidental() {
-                    self.ivars().drawing.borrow_mut().add(mark);
+            let drag = self.ivars().drag.take();
+            match drag {
+                Some(Drag::New(mark)) => {
+                    self.setNeedsDisplayInRect(self.selection_bounds(&mark));
+                    if !mark.is_accidental() {
+                        self.ivars().drawing.borrow_mut().add(mark);
+                        self.changed();
+                    }
                 }
+                Some(Drag::Change { before, moved: true, .. }) => {
+                    self.ivars().drawing.borrow_mut().end_change(before);
+                    self.changed();
+                }
+                _ => {}
             }
         }
     }
@@ -422,7 +288,7 @@ impl PictureView {
             tool: Cell::new(None),
             style: Cell::new(style),
             drawing: RefCell::default(),
-            current: RefCell::default(),
+            drag: RefCell::default(),
             typing: RefCell::default(),
         });
         // SAFETY: the designated initializer of NSView.
@@ -444,6 +310,44 @@ impl PictureView {
         }
     }
 
+    /// Size of a point on screen, which depends on the zoom.
+    fn screen_point(&self) -> f64 {
+        self.enclosingScrollView()
+            .map_or(1.0, |scroll| 1.0 / scroll.magnification())
+    }
+
+    /// An outline, and handles where the shape can be changed.
+    fn paint_selection(&self, mark: &Mark) {
+        let point = self.screen_point();
+        let accent = NSColor::controlAccentColor();
+        accent.set();
+        let handles = mark.handles();
+        if handles.is_empty() {
+            let outline = look::rounded(mark.bounds(), 3.0 * point);
+            outline.setLineWidth(point);
+            outline.stroke();
+        }
+        for handle in handles {
+            let center = CGRect::new(handle, CGSize::ZERO);
+            let dot = NSBezierPath::bezierPathWithOvalInRect(CGRectInset(
+                center,
+                -4.5 * point,
+                -4.5 * point,
+            ));
+            NSColor::whiteColor().set();
+            dot.fill();
+            accent.set();
+            dot.setLineWidth(1.5 * point);
+            dot.stroke();
+        }
+    }
+
+    /// Everything that is drawn for a mark when it is selected.
+    fn selection_bounds(&self, mark: &Mark) -> CGRect {
+        let margin = -8.0 * self.screen_point();
+        CGRectInset(mark.bounds(), margin, margin)
+    }
+
     /// Pointer position, limited to the picture.
     fn location(&self, event: &NSEvent) -> CGPoint {
         let p = self.convertPoint_fromView(event.locationInWindow(), None);
@@ -451,13 +355,78 @@ impl PictureView {
         CGPoint::new(p.x.clamp(0.0, size.width), p.y.clamp(0.0, size.height))
     }
 
+    /// Redraws, and tells the preview that marks or selection are different now.
+    fn changed(&self) {
+        // The visible part is small, and undo can change marks anywhere in it.
+        self.setNeedsDisplayInRect(self.visibleRect());
+        if let Some(window) = self.window() {
+            window.invalidateCursorRectsForView(self);
+        }
+        // SAFETY: the action takes an optional object.
+        unsafe { self.tryToPerform_with(sel!(drawingChanged:), None) };
+    }
+
+    fn select(&self, index: Option<usize>) {
+        let before = self.ivars().drawing.borrow().selected();
+        if before != index {
+            self.ivars().drawing.borrow_mut().select(index);
+            self.changed();
+        }
+    }
+
+    /// Selects nothing. Returns whether something was selected.
+    pub fn deselect(&self) -> bool {
+        let selected = self.ivars().drawing.borrow().selected().is_some();
+        self.select(None);
+        selected
+    }
+
+    fn start_change(&self, handle: Option<usize>, p: CGPoint) {
+        let before = self.ivars().drawing.borrow().start_change();
+        self.ivars().drag.replace(Some(Drag::Change {
+            handle,
+            last: p,
+            before,
+            moved: false,
+        }));
+    }
+
+    /// Delete removes the selected mark and the arrow keys move it, with Shift by more.
+    fn key_for_selection(&self, event: &NSEvent) -> bool {
+        let ivars = self.ivars();
+        let Some(index) = ivars.drawing.borrow().selected() else {
+            return false;
+        };
+        let shift = event.modifierFlags().contains(NSEventModifierFlags::Shift);
+        let step = if shift { 10.0 } else { 1.0 };
+        let (dx, dy) = match event.keyCode() {
+            51 | 117 => {
+                ivars.drawing.borrow_mut().remove(index);
+                self.changed();
+                return true;
+            }
+            123 => (-step, 0.0),
+            124 => (step, 0.0),
+            125 => (0.0, step),
+            126 => (0.0, -step),
+            _ => return false,
+        };
+        let mut drawing = ivars.drawing.borrow_mut();
+        drawing.change(|marks| marks[index].move_by(dx, dy));
+        drop(drawing);
+        self.changed();
+        true
+    }
+
     /// `None` puts the tools away.
     pub fn set_tool(&self, tool: Option<Tool>) {
         self.finish_typing(true);
         self.ivars().tool.set(tool);
-        if let Some(window) = self.window() {
-            window.invalidateCursorRectsForView(self);
+        // Changing the tool is also how to be done with a mark, except to go and move it.
+        if tool.is_some() {
+            self.deselect();
         }
+        self.changed();
     }
 
     pub fn has_tool(&self) -> bool {
@@ -465,60 +434,115 @@ impl PictureView {
     }
 
     pub fn can_undo(&self) -> bool {
-        self.ivars().typing.borrow().is_some() || !self.ivars().drawing.borrow().marks.is_empty()
+        self.ivars().typing.borrow().is_some() || self.ivars().drawing.borrow().can_undo()
     }
 
     pub fn can_redo(&self) -> bool {
-        !self.ivars().drawing.borrow().undone.is_empty()
+        self.ivars().drawing.borrow().can_redo()
     }
 
+    /// The style of the text being typed or the selected mark, otherwise that of new marks.
+    /// `None` if colours make no difference now.
+    pub fn style(&self) -> Option<Style> {
+        let ivars = self.ivars();
+        if let Some(typing) = &*ivars.typing.borrow() {
+            return Some(typing.mark.style);
+        }
+        let selected = ivars.drawing.borrow().selected_mark().cloned();
+        match selected {
+            Some(mark) => (mark.tool != Tool::Hide).then_some(mark.style),
+            None => (ivars.tool.get()?)
+                .ne(&Tool::Hide)
+                .then_some(ivars.style.get()),
+        }
+    }
+
+    /// Changes the style of the text being typed or of the selected mark, and of new marks.
     pub fn set_style(&self, style: Style) {
-        self.finish_typing(true);
-        self.ivars().style.set(style);
+        let ivars = self.ivars();
+        ivars.style.set(style);
+        if let Some(typing) = &mut *ivars.typing.borrow_mut() {
+            typing.mark.style = style;
+            self.show_style(typing);
+            return;
+        }
+        let selected = ivars.drawing.borrow().selected();
+        if let Some(index) = selected {
+            let mut drawing = ivars.drawing.borrow_mut();
+            let mark = &drawing.marks()[index];
+            if mark.tool != Tool::Hide && mark.style != style {
+                drawing.change(|marks| marks[index].style = style);
+            }
+        }
+        self.changed();
     }
 
-    /// Undoes the last mark, or drops the text being typed.
+    /// Undoes the last change, or drops the text being typed.
     pub fn undo(&self) {
         if !self.finish_typing(false) {
-            self.redraw(self.ivars().drawing.borrow_mut().undo());
+            self.ivars().drawing.borrow_mut().undo();
+            self.changed();
         }
     }
 
     pub fn redo(&self) {
         if !self.finish_typing(true) {
-            self.redraw(self.ivars().drawing.borrow_mut().redo());
+            self.ivars().drawing.borrow_mut().redo();
+            self.changed();
         }
     }
 
-    fn redraw(&self, mark: Option<&Mark>) {
-        if let Some(mark) = mark {
-            self.setNeedsDisplayInRect(mark.bounds());
-        }
-    }
-
-    /// The marks to export, with the revision they belong to. Text being typed is included.
+    /// The marks to export, with their version. Text being typed is included.
     pub fn marks(&self) -> (Vec<Mark>, usize) {
         self.finish_typing(true);
         let drawing = self.ivars().drawing.borrow();
-        (drawing.marks.clone(), drawing.revision)
+        (drawing.marks().to_vec(), drawing.version())
     }
 
-    /// Whether there are marks that are not part of the export of `exported`.
+    /// Whether there are marks that are not part of the export of version `exported`.
     pub fn has_unsaved_marks(&self, exported: usize) -> bool {
         self.finish_typing(true);
         let drawing = self.ivars().drawing.borrow();
-        !drawing.marks.is_empty() && drawing.revision != exported
+        !drawing.marks().is_empty() && drawing.version() != exported
     }
 
-    fn start_typing(&self, mark: Mark) {
-        let origin = mark.points[0];
-        let field = NSTextField::textFieldWithString(ns_string!(""), self.mtm());
-        field.setFont(Some(&NSFont::boldSystemFontOfSize(mark.style.font_size())));
-        field.setTextColor(Some(&color(mark.style.color, 1.0)));
+    fn edit_text(&self, index: usize) {
+        let mark = self.ivars().drawing.borrow().marks()[index].clone();
+        self.select(Some(index));
+        self.start_typing(mark, Some(index));
+    }
+
+    fn start_typing(&self, mark: Mark, index: Option<usize>) {
+        let field = NSTextField::textFieldWithString(
+            &objc2_foundation::NSString::from_str(&mark.text),
+            self.mtm(),
+        );
         field.setPlaceholderString(Some(ns_string!("Type, then press Return")));
         field.setBezeled(false);
         field.setBordered(false);
         field.setDrawsBackground(false);
+        // SAFETY: the field does not outlive this view, which is its superview.
+        unsafe { field.setDelegate(Some(ProtocolObject::from_ref(self))) };
+        let typing = Typing {
+            field: field.clone(),
+            mark,
+            index,
+        };
+        self.show_style(&typing);
+        self.ivars().typing.replace(Some(typing));
+        self.addSubview(&field);
+        if let Some(window) = self.window() {
+            window.makeFirstResponder(Some(&field));
+        }
+        self.changed();
+    }
+
+    /// Makes the text field look like the mark it will become.
+    fn show_style(&self, typing: &Typing) {
+        let Typing { field, mark, .. } = typing;
+        let origin = mark.origin();
+        field.setFont(Some(&NSFont::boldSystemFontOfSize(mark.style.font_size())));
+        field.setTextColor(Some(&color(mark.style.color, 1.0)));
         field.sizeToFit();
         let width = (self.bounds().size.width - origin.x).max(240.0);
         // A text field insets its text by two points; line it up with where it will be drawn.
@@ -526,19 +550,18 @@ impl PictureView {
             CGPoint::new(origin.x - 2.0, origin.y),
             CGSize::new(width, field.frame().size.height),
         ));
-        // SAFETY: the field does not outlive this view, which is its superview.
-        unsafe { field.setDelegate(Some(ProtocolObject::from_ref(self))) };
-        self.addSubview(&field);
-        self.ivars().typing.replace(Some((field.clone(), mark)));
-        if let Some(window) = self.window() {
-            window.makeFirstResponder(Some(&field));
-        }
     }
 
     /// Ends typing and keeps or drops the text. Returns whether text was being typed.
     fn finish_typing(&self, keep: bool) -> bool {
         // Taken first: removing the field ends editing, which calls this again.
-        let Some((field, mut mark)) = self.ivars().typing.take() else {
+        let typing = self.ivars().typing.take();
+        let Some(Typing {
+            field,
+            mut mark,
+            index,
+        }) = typing
+        else {
             return false;
         };
         mark.text = field.stringValue().to_string();
@@ -546,137 +569,22 @@ impl PictureView {
         if let Some(window) = self.window() {
             window.makeFirstResponder(Some(self));
         }
-        if keep && !mark.is_accidental() {
-            self.setNeedsDisplayInRect(mark.bounds());
-            self.ivars().drawing.borrow_mut().add(mark);
-        }
-        true
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const RED: Style = Style {
-        color: (1.0, 0.0, 0.0),
-        width: 4.0,
-    };
-    const SCALE: f64 = 2.0;
-
-    /// A grey picture of 100 by 80 points.
-    fn picture() -> Arc<Frame> {
-        let (width, height) = (200, 160);
-        let data = [128, 128, 128, 255].repeat(width * height);
-        Arc::new(Frame {
-            width,
-            height,
-            data,
-        })
-    }
-
-    fn mark(tool: Tool, points: &[(f64, f64)]) -> Mark {
-        let mut points = points.iter().map(|&(x, y)| CGPoint::new(x, y));
-        let mut mark = Mark::new(tool, RED, points.next().unwrap());
-        points.for_each(|p| mark.drag_to(p));
-        mark
-    }
-
-    /// Blue, green and red at a position in points.
-    fn pixel(frame: &Frame, x: f64, y: f64) -> [u8; 3] {
-        let i = (x * SCALE) as usize * 4;
-        frame.row((y * SCALE) as usize)[i..i + 3]
-            .try_into()
-            .unwrap()
-    }
-
-    const GREY: [u8; 3] = [128; 3];
-
-    fn is_red([b, g, r]: [u8; 3]) -> bool {
-        r > 240 && g < 60 && b < 60
-    }
-
-    #[test]
-    fn hide_replaces_every_pixel_and_nothing_else() {
-        let original = picture();
-        let hidden = mark(Tool::Hide, &[(50.3, 30.2), (20.0, 10.0)]);
-        let out = flatten(&original, SCALE, &[hidden]).unwrap();
-        for y in 0..out.height {
-            for x in 0..out.width {
-                let inside = (40..102).contains(&x) && (20..62).contains(&y);
-                let expected = if inside { [0; 3] } else { GREY };
-                assert_eq!(out.row(y)[x * 4..x * 4 + 3], expected, "{x}, {y}");
+        if keep {
+            let mut drawing = self.ivars().drawing.borrow_mut();
+            match index {
+                None if mark.is_accidental() => {}
+                None => drawing.add(mark),
+                // Emptied on purpose.
+                Some(index) if mark.is_accidental() => drawing.remove(index),
+                Some(index) => {
+                    let old = &drawing.marks()[index];
+                    if (&old.text, old.style) != (&mark.text, mark.style) {
+                        drawing.change(|marks| marks[index] = mark);
+                    }
+                }
             }
         }
-        // The original stays as it was, for undo.
-        assert_eq!(pixel(&original, 30.0, 20.0), GREY);
-    }
-
-    #[test]
-    fn shapes_are_drawn_where_they_were_dragged() {
-        let rectangle = mark(Tool::Rectangle, &[(10.0, 10.0), (60.0, 40.0)]);
-        let out = flatten(&picture(), SCALE, &[rectangle]).unwrap();
-        assert!(is_red(pixel(&out, 10.0, 25.0)) && is_red(pixel(&out, 35.0, 40.0)));
-        assert_eq!(pixel(&out, 35.0, 25.0), GREY);
-        assert_eq!(pixel(&out, 35.0, 70.0), GREY);
-
-        let arrow = mark(Tool::Arrow, &[(10.0, 70.0), (90.0, 70.0)]);
-        let out = flatten(&picture(), SCALE, &[arrow]).unwrap();
-        assert!(is_red(pixel(&out, 15.0, 70.0)) && is_red(pixel(&out, 86.0, 70.0)));
-        // The head is wider than the line, and only at the end.
-        assert!(is_red(pixel(&out, 74.0, 64.0)));
-        assert_eq!(pixel(&out, 15.0, 64.0), GREY);
-
-        let pen = mark(Tool::Pen, &[(5.0, 5.0), (50.0, 5.0), (50.0, 60.0)]);
-        let out = flatten(&picture(), SCALE, &[pen]).unwrap();
-        assert!(is_red(pixel(&out, 25.0, 5.0)) && is_red(pixel(&out, 50.0, 30.0)));
-        assert_eq!(pixel(&out, 25.0, 30.0), GREY);
-    }
-
-    #[test]
-    fn text_is_upright_and_inside_its_bounds() {
-        let mut text = mark(Tool::Text, &[(10.0, 20.0)]);
-        text.text = "L".into();
-        let bounds = text.bounds();
-        let out = flatten(&picture(), SCALE, &[text]).unwrap();
-        let red: Vec<(usize, usize)> = (0..out.height)
-            .flat_map(|y| (0..out.width).map(move |x| (x, y)))
-            .filter(|&(x, y)| is_red(out.row(y)[x * 4..x * 4 + 3].try_into().unwrap()))
-            .collect();
-        assert!(!red.is_empty());
-        let inside = |v: usize, min: f64, max: f64| (min..=max).contains(&(v as f64 / SCALE));
-        assert!(red.iter().all(|&(x, y)| {
-            inside(x, bounds.min().x, bounds.max().x) && inside(y, bounds.min().y, bounds.max().y)
-        }));
-        // An upright L is widest at the bottom.
-        let count = |row: usize| red.iter().filter(|&&(_, y)| y == row).count();
-        let (top, bottom) = (red[0].1, red[red.len() - 1].1);
-        assert!(count(bottom - 1) > count(top + 1));
-    }
-
-    #[test]
-    fn undo_and_redo() {
-        let mut drawing = Drawing::default();
-        assert!(drawing.undo().is_none() && drawing.redo().is_none());
-        drawing.add(mark(Tool::Pen, &[(1.0, 1.0)]));
-        drawing.add(mark(Tool::Arrow, &[(1.0, 1.0), (9.0, 9.0)]));
-        assert_eq!(drawing.undo().unwrap().tool, Tool::Arrow);
-        assert_eq!(drawing.redo().unwrap().tool, Tool::Arrow);
-        drawing.undo();
-        let before = drawing.revision;
-        drawing.add(mark(Tool::Hide, &[(1.0, 1.0), (9.0, 9.0)]));
-        assert_ne!(drawing.revision, before);
-        // A new mark ends what could be redone.
-        assert!(drawing.redo().is_none());
-        assert_eq!(drawing.marks.len(), 2);
-    }
-
-    #[test]
-    fn clicks_without_a_drag_leave_nothing() {
-        for tool in [Tool::Arrow, Tool::Rectangle, Tool::Hide, Tool::Text] {
-            assert!(mark(tool, &[(5.0, 5.0), (6.0, 6.0)]).is_accidental());
-        }
-        assert!(!mark(Tool::Pen, &[(5.0, 5.0)]).is_accidental());
-        assert!(!mark(Tool::Arrow, &[(5.0, 5.0), (30.0, 5.0)]).is_accidental());
+        self.changed();
+        true
     }
 }

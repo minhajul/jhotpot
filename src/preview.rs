@@ -25,9 +25,10 @@ use objc2_foundation::{
 use objc2_uniform_type_identifiers::UTType;
 
 use crate::capture::Shot;
-use crate::drawing::{self, Mark, PictureView, Style, TOOL_KEYS, Tool};
+use crate::drawing::PictureView;
 use crate::export::{self, Format};
 use crate::look::{self, Card, Color, symbol};
+use crate::marks::{self, Mark, Style, TOOL_KEYS, Tool};
 use crate::permissions::{activate, confirm, show_error};
 use crate::settings::Settings;
 use crate::stitch::Frame;
@@ -38,7 +39,7 @@ const MIN_SIZE: CGSize = CGSize::new(780.0, 420.0);
 
 /// The first choice puts the tools away. In the order of `TOOL_KEYS`.
 const TOOLS: [(&str, &str, Option<Tool>); 6] = [
-    ("cursorarrow", "Look around", None),
+    ("cursorarrow", "Select and move", None),
     ("arrow.up.right", "Arrow", Some(Tool::Arrow)),
     ("rectangle", "Rectangle", Some(Tool::Rectangle)),
     ("scribble", "Pen", Some(Tool::Pen)),
@@ -91,12 +92,14 @@ struct PreviewIvars {
     size: String,
     picture: Retained<PictureView>,
     tools: Retained<NSSegmentedControl>,
-    /// Colours and widths, only visible while a tool uses them.
+    colors: Retained<NSSegmentedControl>,
+    widths: Retained<NSSegmentedControl>,
+    /// Holds colours and widths. Only visible while they make a difference.
     styles: Retained<Card>,
     copy_button: Retained<NSButton>,
     color: Cell<Color>,
     width: Cell<f64>,
-    /// Revision of the drawing in the last export.
+    /// Version of the drawing in the last export.
     exported: Cell<usize>,
     /// An export is running or its dialog is open.
     busy: Cell<bool>,
@@ -179,8 +182,9 @@ define_class!(
             let index = TOOL_KEYS.find(&key.to_string().to_lowercase()).unwrap_or(0);
             if index < TOOLS.len() {
                 self.choose_tool(index);
+            } else if self.ivars().picture.deselect() {
+                // Esc goes back step by step: selection, tool, window.
             } else if self.ivars().picture.has_tool() {
-                // Esc puts the tool away first, and closes the window the next time.
                 self.choose_tool(0);
             } else {
                 self.ivars().window.performClose(None);
@@ -224,6 +228,22 @@ define_class!(
                 color: ivars.color.get(),
                 width: ivars.width.get(),
             });
+        }
+
+        /// The picture view calls this when marks or selection changed.
+        #[unsafe(method(drawingChanged:))]
+        fn drawing_changed(&self, _: Option<&AnyObject>) {
+            let ivars = self.ivars();
+            let style = ivars.picture.style();
+            ivars.styles.setHidden(style.is_none());
+            if let Some(Style { color, width }) = style {
+                ivars.color.set(color);
+                ivars.width.set(width);
+                let index = COLORS.iter().position(|c| c.1 == color).unwrap_or(0);
+                ivars.colors.setSelectedSegment(index as isize);
+                let index = WIDTHS.iter().position(|w| w.1 == width).unwrap_or(0);
+                ivars.widths.setSelectedSegment(index as isize);
+            }
         }
     }
 );
@@ -327,6 +347,8 @@ impl Preview {
             window: window.clone(),
             picture: picture.clone(),
             tools: tools.clone(),
+            colors: colors.clone(),
+            widths: widths.clone(),
             styles: styles.clone(),
             copy_button: copy_button.clone(),
             color: Cell::new(color),
@@ -391,13 +413,8 @@ impl Preview {
 
     fn choose_tool(&self, index: usize) {
         let ivars = self.ivars();
-        let tool = TOOLS[index].2;
         ivars.tools.setSelectedSegment(index as isize);
-        ivars.picture.set_tool(tool);
-        // The box for hiding things is always black.
-        ivars
-            .styles
-            .setHidden(matches!(tool, None | Some(Tool::Hide)));
+        ivars.picture.set_tool(TOOLS[index].2);
         ivars.window.makeFirstResponder(Some(&ivars.picture));
     }
 
@@ -494,13 +511,13 @@ impl Preview {
     /// What an export needs, ready to be sent to a worker thread.
     fn start_export(&self) -> Export {
         let ivars = self.ivars();
-        let (marks, revision) = ivars.picture.marks();
+        let (marks, version) = ivars.picture.marks();
         Export {
             preview: MainThreadBound::new(self.retain(), self.mtm()),
             frame: ivars.frame.clone(),
             scale: ivars.scale,
             marks,
-            revision,
+            version,
         }
     }
 
@@ -593,19 +610,19 @@ struct Export {
     frame: Arc<Frame>,
     scale: f64,
     marks: Vec<Mark>,
-    revision: usize,
+    version: usize,
 }
 
 impl Export {
     /// The picture with the drawing on it.
     fn picture(&self) -> Result<Arc<Frame>, String> {
-        drawing::flatten(&self.frame, self.scale, &self.marks)
+        marks::flatten(&self.frame, self.scale, &self.marks)
     }
 
     fn finish(self, mtm: MainThreadMarker, result: Result<String, String>) {
         let preview = self.preview.get(mtm);
         if result.is_ok() {
-            preview.ivars().exported.set(self.revision);
+            preview.ivars().exported.set(self.version);
         }
         preview.finished(result);
     }
