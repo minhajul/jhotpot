@@ -5,15 +5,16 @@ use std::ptr::{self, NonNull};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use objc2_app_kit::NSRunningApplication;
 use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect,
     CGSize, ConcreteType,
 };
 use objc2_core_graphics::{
-    CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo, CGWindowListOption,
-    kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowNumber,
-    kCGWindowOwnerPID,
+    CGRectContainsPoint, CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo,
+    CGWindowListOption, kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer,
+    kCGWindowNumber, kCGWindowOwnerPID,
 };
 
 /// Smallest side of a window or area worth capturing, in points.
@@ -28,7 +29,7 @@ pub struct Window {
 }
 
 /// Visible normal windows of other apps, front to back.
-fn windows() -> Vec<Window> {
+pub fn windows() -> Vec<Window> {
     let options =
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
     let Some(list) = CGWindowListCopyWindowInfo(options, kCGNullWindowID) else {
@@ -83,19 +84,11 @@ pub fn active_window(front_pid: Option<i32>) -> Option<Window> {
         .cloned()
 }
 
-/// The window as it is now, or `None` if it has gone.
-pub fn refresh(window: &Window) -> Option<Window> {
-    windows().into_iter().find(|w| w.id == window.id)
-}
-
-/// The front window at a point.
-pub fn window_at(point: CGPoint) -> Option<Window> {
-    windows().into_iter().find(|w| contains(w.bounds, point))
-}
-
-pub fn contains(rect: CGRect, p: CGPoint) -> bool {
-    let (min, max) = (rect.min(), rect.max());
-    p.x >= min.x && p.x < max.x && p.y >= min.y && p.y < max.y
+/// The front window at a point, from a list made by [`windows`].
+pub fn front_at(windows: &[Window], point: CGPoint) -> Option<&Window> {
+    windows
+        .iter()
+        .find(|w| CGRectContainsPoint(w.bounds, point))
 }
 
 pub fn intersection(a: CGRect, b: CGRect) -> CGRect {
@@ -222,7 +215,10 @@ const CHROMIUM_BROWSERS: [&str; 7] = [
 
 /// The main scrollable area of a window: the largest web page if there is one, otherwise the
 /// largest scroll area. Talks to the other app, so call it from a worker thread.
-pub fn find_scroll_area(window: &Window, bundle_id: &str) -> Option<CGRect> {
+pub fn find_scroll_area(window: &Window) -> Option<CGRect> {
+    let bundle_id = NSRunningApplication::runningApplicationWithProcessIdentifier(window.pid)
+        .and_then(|app| app.bundleIdentifier())
+        .map_or(String::new(), |id| id.to_string());
     // SAFETY: creating the elements has no preconditions. The timeout applies to all elements
     // when set on the system-wide one, so a hanging app cannot block us for long.
     let app = unsafe {

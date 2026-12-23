@@ -14,6 +14,7 @@ use objc2_core_graphics::{
 use objc2_image_io::{CGImageDestination, kCGImagePropertyDPIHeight, kCGImagePropertyDPIWidth};
 
 use crate::capture::to_image;
+use crate::page::SCROLLBAR;
 use crate::stitch::Frame;
 
 /// A4 in PDF points.
@@ -88,7 +89,7 @@ fn write_pdf(frame: &Arc<Frame>, scale: f64, url: &CFURL) -> Result<(), String> 
     let points_per_pixel = PAGE.width / frame.width as f64;
     let rows_per_page = (PAGE.height / points_per_pixel) as usize;
     let mut result = Ok(());
-    for rows in split_pages(frame, rows_per_page, (16.0 * scale) as usize) {
+    for rows in split_pages(frame, rows_per_page, (SCROLLBAR * scale) as usize) {
         let Some(image) = to_image(frame, rows.start, rows.len()) else {
             result = Err("There is not enough memory.".into());
             break;
@@ -137,7 +138,7 @@ fn split_pages(frame: &Frame, page: usize, scrollbar: usize) -> Vec<Range<usize>
 
 /// Whether a row has a single colour, not counting the scrollbar.
 fn is_plain(frame: &Frame, y: usize, scrollbar: usize) -> bool {
-    let width = frame.width - scrollbar.min(frame.width / 8);
+    let width = frame.usable_width(scrollbar);
     let row = &frame.row(y)[..width * 4];
     row.as_chunks::<4>()
         .0

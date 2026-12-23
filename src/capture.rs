@@ -14,19 +14,18 @@ use objc2::runtime::NSObjectProtocol;
 use objc2::{AnyThread, RefEncode, sel};
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    CGBitmapInfo, CGBlendMode, CGColorRenderingIntent, CGColorSpace, CGContext, CGDataProvider,
-    CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
+    CGBitmapContextCreate, CGBitmapInfo, CGBlendMode, CGColorRenderingIntent, CGColorSpace,
+    CGContext, CGDataProvider, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
 };
 use objc2_foundation::{NSArray, NSError};
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration, SCWindow,
+    SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
+    SCStreamErrorCode, SCWindow,
 };
 
 use crate::stitch::Frame;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-/// `SCStreamErrorUserDeclined`
-const USER_DECLINED: isize = -3801;
 
 pub enum CaptureError {
     NotPermitted,
@@ -71,7 +70,9 @@ fn wait_for<T: RefEncode + 'static, R: 'static>(
         let result = retain(value).ok_or_else(|| {
             // SAFETY: the error is null or valid during the callback.
             match unsafe { error.as_ref() } {
-                Some(e) if e.code() == USER_DECLINED => CaptureError::NotPermitted,
+                Some(e) if e.code() == SCStreamErrorCode::UserDeclined.0 => {
+                    CaptureError::NotPermitted
+                }
                 Some(e) => CaptureError::Failed(e.localizedDescription().to_string()),
                 None => "macOS returned no image.".into(),
             }
@@ -245,19 +246,6 @@ impl Camera {
 const BITMAP_INFO: u32 =
     CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
 
-unsafe extern "C" {
-    // Not in objc2-core-graphics 0.3.2.
-    fn CGBitmapContextCreate(
-        data: *mut c_void,
-        width: usize,
-        height: usize,
-        bits_per_component: usize,
-        bytes_per_row: usize,
-        space: Option<&CGColorSpace>,
-        bitmap_info: u32,
-    ) -> Option<NonNull<CGContext>>;
-}
-
 fn srgb() -> Option<CFRetained<CGColorSpace>> {
     // SAFETY: the name is a constant string.
     CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
@@ -277,7 +265,7 @@ fn to_frame(image: &CGImage, crop: Option<PixelRect>) -> Result<Frame, CaptureEr
     let (width, height) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
     let mut data = vec![0u8; width * height * 4];
     // SAFETY: `data` holds `height` rows of `width * 4` bytes and outlives the context, which is
-    // released at the end of this block. The function follows the create rule.
+    // released at the end of this block.
     unsafe {
         let context = CGBitmapContextCreate(
             data.as_mut_ptr().cast(),
@@ -289,7 +277,6 @@ fn to_frame(image: &CGImage, crop: Option<PixelRect>) -> Result<Frame, CaptureEr
             BITMAP_INFO,
         )
         .ok_or("There is not enough memory for the image.")?;
-        let context = CFRetained::from_raw(context);
         CGContext::set_blend_mode(Some(&context), CGBlendMode::Copy);
         let size = CGSize::new(width as f64, height as f64);
         CGContext::draw_image(

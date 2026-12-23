@@ -10,8 +10,9 @@
 //! be part of the run. The header survives once (from the first frame) and the footer once (from
 //! the last frame).
 
+use std::rc::Rc;
+
 /// Tightly packed 8-bit BGRA pixels, top row first.
-#[derive(Clone)]
 pub struct Frame {
     pub width: usize,
     pub height: usize,
@@ -22,6 +23,11 @@ impl Frame {
     pub fn row(&self, y: usize) -> &[u8] {
         let stride = self.width * 4;
         &self.data[y * stride..(y + 1) * stride]
+    }
+
+    /// Width without the strip on the right that may show a scrollbar.
+    pub fn usable_width(&self, scrollbar: usize) -> usize {
+        self.width - scrollbar.min(self.width / 8)
     }
 }
 
@@ -204,6 +210,7 @@ impl Pair<'_> {
         if overlap < MIN_RUN {
             return None;
         }
+        let too_short = |run: usize| run < MIN_RUN || run * 100 < overlap * 40;
         let soft_limit = mask.count_ones() / 12;
         // Maximum-scoring run of rows (Kadane). Detail counts more than blank rows, and a
         // clearly different row costs more than a few good ones can earn back.
@@ -219,6 +226,10 @@ impl Pair<'_> {
             if score <= 0 {
                 score = 0;
                 start = y + 1;
+                // Most offsets are wrong. Stop once no remaining run can be long enough.
+                if too_short((best.2 - best.1).max(end - start)) {
+                    return None;
+                }
             } else if score > best.0 {
                 best = (score, start, y + 1);
             }
@@ -233,7 +244,7 @@ impl Pair<'_> {
             _ if off <= hint / 4 => 60,
             _ => 90,
         };
-        if run < MIN_RUN || run * 100 < overlap * 40 {
+        if too_short(run) {
             return None;
         }
         let (mut evidence, mut soft, mut hard) = (0, 0, 0);
@@ -485,7 +496,7 @@ pub struct Stitcher {
     scrollbar: usize,
     max_height: usize,
     out: Vec<u8>,
-    prev: Option<(Frame, Signature)>,
+    prev: Option<(Rc<Frame>, Signature)>,
     covered: usize,
     /// The last content-based match was where the hint said it would be.
     hint_trusted: bool,
@@ -527,8 +538,9 @@ impl Stitcher {
 
     /// Adds a frame that was captured after scrolling down by about `expected` pixels since the
     /// last frame that was accepted.
-    pub fn push(&mut self, frame: Frame, expected: usize) -> Step {
-        let usable_width = frame.width - self.scrollbar.min(frame.width / 8);
+    pub fn push(&mut self, frame: impl Into<Rc<Frame>>, expected: usize) -> Step {
+        let frame = frame.into();
+        let usable_width = frame.usable_width(self.scrollbar);
         let sig = Signature::new(&frame, usable_width);
         let Some((prev, prev_sig)) = &self.prev else {
             self.out = frame.data.clone();
@@ -617,8 +629,9 @@ pub fn looks_same(a: &Frame, b: &Frame, scrollbar: usize) -> bool {
     if (a.width, a.height) != (b.width, b.height) {
         return false;
     }
-    let width = a.width - scrollbar.min(a.width / 8);
-    let (mut different, mut count) = (0usize, 0usize);
+    let width = a.usable_width(scrollbar);
+    let limit = width * a.height.div_ceil(3) / 5000;
+    let mut different = 0;
     for y in (0..a.height).step_by(3) {
         let (ra, rb) = (&a.row(y)[..width * 4], &b.row(y)[..width * 4]);
         if ra != rb {
@@ -629,10 +642,12 @@ pub fn looks_same(a: &Frame, b: &Frame, scrollbar: usize) -> bool {
                 .zip(rb.as_chunks::<4>().0)
                 .filter(|(p, q)| (0..3).any(|i| p[i].abs_diff(q[i]) > 10))
                 .count();
+            if different > limit {
+                return false;
+            }
         }
-        count += width;
     }
-    different * 5000 <= count
+    true
 }
 
 #[cfg(test)]

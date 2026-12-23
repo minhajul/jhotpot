@@ -123,6 +123,7 @@ cargo fmt --check
 | `src/overlay.rs`     | Selection overlay and progress panel                   |
 | `src/preview.rs`     | Preview window                                         |
 | `src/export.rs`      | PNG and PDF                                            |
+| `src/threads.rs`     | Moves work between the main thread and workers         |
 
 ## License
 

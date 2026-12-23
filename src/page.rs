@@ -1,6 +1,6 @@
 //! Captures an entire page: scroll, wait, take a picture, join, repeat. Runs on a worker thread.
 
-use std::sync::Mutex;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -8,47 +8,19 @@ use std::time::{Duration, Instant};
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect};
 use objc2_core_graphics::{
     CGAssociateMouseAndMouseCursorPosition, CGEvent, CGEventFlags, CGEventSource,
-    CGEventSourceStateID, CGEventTapLocation, CGEventType, CGMouseButton, CGScrollEventUnit,
-    CGWarpMouseCursorPosition,
+    CGEventSourceStateID, CGEventTapLocation, CGEventType, CGMouseButton, CGRectContainsPoint,
+    CGScrollEventUnit, CGWarpMouseCursorPosition,
 };
 
 use crate::capture::{Camera, CaptureError, PixelRect, Shot};
 use crate::stitch::{Frame, Step, Stitcher, looks_same};
-use crate::target::{self, Window, contains};
+use crate::target::{self, Window};
 
 const MAX_HEIGHT: usize = 40_000;
 /// Share of the free height to scroll per step. The rest is the overlap used for matching.
 const STEP: f64 = 0.7;
 /// Width in points of the strip on the right that may show a scrollbar.
-const SCROLLBAR: f64 = 16.0;
-
-/// Shared between the capture and the user interface.
-#[derive(Default)]
-pub struct Control {
-    stop: AtomicBool,
-    /// Where the progress panel is. Scrolling pauses while the pointer is there, because the
-    /// pointer is borrowed for a moment on every scroll and a click on Stop would miss.
-    panel: Mutex<Option<CGRect>>,
-}
-
-impl Control {
-    pub fn stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
-    }
-
-    pub fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
-    }
-
-    pub fn set_panel(&self, rect: CGRect) {
-        *self.panel.lock().unwrap() = Some(rect);
-    }
-
-    fn pointer_on_panel(&self) -> bool {
-        let panel = *self.panel.lock().unwrap();
-        panel.is_some_and(|rect| contains(rect, pointer_position()))
-    }
-}
+pub const SCROLLBAR: f64 = 16.0;
 
 pub enum Progress {
     Scrolling,
@@ -81,7 +53,7 @@ impl Scroller {
         // Just above the page is usually a toolbar. A page that fills the window has none; then
         // use its left edge.
         let above = CGPoint::new(area.mid().x, area.min().y - 3.0);
-        let parking = if contains(window, above) {
+        let parking = if CGRectContainsPoint(window, above) {
             above
         } else {
             CGPoint::new(area.min().x + 1.0, area.mid().y)
@@ -146,7 +118,7 @@ impl Scroller {
         }
         // Give the window server time to route the events before the pointer leaves.
         sleep(Duration::from_millis(30));
-        let rest = if contains(self.area, self.original) {
+        let rest = if CGRectContainsPoint(self.area, self.original) {
             self.parking
         } else {
             self.original
@@ -166,7 +138,7 @@ impl Drop for Scroller {
 struct Page<'a> {
     camera: Camera,
     crop: PixelRect,
-    control: &'a Control,
+    stop: &'a AtomicBool,
 }
 
 impl Page<'_> {
@@ -187,7 +159,8 @@ impl Page<'_> {
             let same = |other: &Frame| looks_same(other, &now, self.scrollbar());
             let reacted = start.elapsed() > REACT || !before.is_some_and(same);
             let steady = last.as_ref().is_some_and(same);
-            if (reacted && steady) || start.elapsed() > GIVE_UP || self.control.stopped() {
+            if (reacted && steady) || start.elapsed() > GIVE_UP || self.stop.load(Ordering::Relaxed)
+            {
                 return Ok(now);
             }
             last = Some(now);
@@ -197,7 +170,6 @@ impl Page<'_> {
 
 /// Part of the window's picture that shows `area`.
 fn crop_for(camera: &Camera, window: &Window, area: CGRect) -> Result<PixelRect, CaptureError> {
-    let area = target::intersection(area, window.bounds);
     let px = |v: f64, max: usize| ((v * camera.scale).round() as usize).min(max);
     let (min, max, origin) = (area.min(), area.max(), window.bounds.origin);
     let (x, y) = (
@@ -216,23 +188,24 @@ fn crop_for(camera: &Camera, window: &Window, area: CGRect) -> Result<PixelRect,
     Ok(crop)
 }
 
-/// Captures the scrollable `area` of `window` from top to bottom. Returns `None` if stopped
-/// before anything was captured.
+/// Captures the scrollable `area` of `window`, which must be inside it, from top to bottom until
+/// `stop` is set. Returns `None` if stopped before anything was captured.
+///
+/// Scrolling pauses while the pointer is on the progress `panel`: the pointer is borrowed for a
+/// moment on every scroll, and a click on Stop would miss.
 pub fn capture(
     window: &Window,
     area: CGRect,
-    control: &Control,
+    panel: CGRect,
+    stop: &AtomicBool,
     progress: &dyn Fn(Progress),
 ) -> Result<Option<Shot>, CaptureError> {
+    let stopped = || stop.load(Ordering::Relaxed);
     progress(Progress::Scrolling);
     let camera = Camera::window(window.id)?.without_child_windows();
     let scale = camera.scale;
     let crop = crop_for(&camera, window, area)?;
-    let page = Page {
-        camera,
-        crop,
-        control,
-    };
+    let page = Page { camera, crop, stop };
     let mut scroller = Scroller::new(area, window.bounds);
     // Usually the middle works. If it is over something that does not scroll the page, such as a
     // map or an inner list, try closer to the sides.
@@ -240,39 +213,39 @@ pub fn capture(
         [0.5, 0.9, 0.1].map(|x| CGPoint::new(area.min().x + area.size.width * x, area.mid().y));
     let mut aim = 0;
 
-    let mut view = page.settled(None)?;
+    let mut view = Rc::new(page.settled(None)?);
     // One big scroll is enough for most apps, but some limit the distance per event. Do not go on
     // for long: chats load older content forever, and animated pages never look the same.
     for _ in 0..4 {
-        if control.stopped() {
+        if stopped() {
             return Ok(None);
         }
-        check_target(window, aims[aim]).map_err(|m| CaptureError::Failed(m.into()))?;
+        check_target(window, aims[aim])?;
         scroller.scroll(aims[aim], 50_000, 10_000);
         let next = page.settled(Some(&view))?;
         let at_top = looks_same(&view, &next, page.scrollbar());
-        view = next;
+        view = Rc::new(next);
         if at_top {
             break;
         }
     }
-    if control.stopped() {
+    if stopped() {
         return Ok(None);
     }
 
     let mut stitcher = Stitcher::new(page.scrollbar(), MAX_HEIGHT);
-    let mut done = stitcher.push(view.clone(), 0) == Step::Full;
+    let mut done = stitcher.push(Rc::clone(&view), 0) == Step::Full;
     let mut problem = None;
     let mut moved = false;
     let mut unchanged = 0;
     progress(Progress::Captured(stitcher.height()));
 
-    while !done && !control.stopped() {
-        while control.pointer_on_panel() && !control.stopped() {
+    while !done && !stopped() {
+        while CGRectContainsPoint(panel, pointer_position()) && !stopped() {
             progress(Progress::Paused);
             sleep(Duration::from_millis(100));
         }
-        if control.stopped() {
+        if stopped() {
             break;
         }
         if let Err(message) = check_target(window, aims[aim]) {
@@ -284,20 +257,20 @@ pub fn capture(
             .max(20.0) as i32;
         let expected = (distance as f64 * scale) as usize;
         scroller.scroll(aims[aim], -distance, 100);
-        view = page.settled(Some(&view))?;
-        if control.stopped() {
+        view = Rc::new(page.settled(Some(&view))?);
+        if stopped() {
             break;
         }
-        let mut step = stitcher.push(view.clone(), expected);
+        let mut step = stitcher.push(Rc::clone(&view), expected);
         if step == Step::NoMatch {
             // One more try with a larger overlap, which also gives late content time to load.
             let back = distance * 2 / 5;
             scroller.scroll(aims[aim], back, 100);
-            view = page.settled(Some(&view))?;
-            if control.stopped() {
+            view = Rc::new(page.settled(Some(&view))?);
+            if stopped() {
                 break;
             }
-            step = stitcher.push(view.clone(), expected - (back as f64 * scale) as usize);
+            step = stitcher.push(Rc::clone(&view), expected - (back as f64 * scale) as usize);
         }
         match step {
             Step::Started | Step::Appended(_) => {
@@ -330,7 +303,7 @@ pub fn capture(
 
     let notes = stitcher.notes();
     let mut messages: Vec<&str> = problem.into_iter().collect();
-    if control.stopped() {
+    if stopped() {
         messages.push("Stopped before the end of the page.");
     } else if !moved && problem.is_none() {
         messages.push("The area did not scroll, so this is only what was visible.");
@@ -347,11 +320,15 @@ pub fn capture(
 
 /// Scrolling is only safe while the window is where we left it, with nothing on top.
 fn check_target(window: &Window, aim: CGPoint) -> Result<(), &'static str> {
-    let now = target::refresh(window).ok_or("Stopped early: the window was closed or hidden.")?;
+    let windows = target::windows();
+    let now = windows
+        .iter()
+        .find(|w| w.id == window.id)
+        .ok_or("Stopped early: the window was closed or hidden.")?;
     if now.bounds != window.bounds {
         return Err("Stopped early: the window was moved or resized.");
     }
-    match target::window_at(aim) {
+    match target::front_at(&windows, aim) {
         Some(top) if top.pid == window.pid => Ok(()),
         _ => Err("Stopped early: another window covered the page."),
     }

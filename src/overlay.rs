@@ -1,6 +1,7 @@
 //! The dimmed selection overlay and the small progress panel.
 
 use std::cell::Cell;
+use std::sync::Arc;
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -12,11 +13,13 @@ use objc2_app_kit::{
     NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{
+    CGRectContainsPoint, CGRectInset, CGRectOffset, CGRectStandardize, CGRectUnion,
+};
 use objc2_foundation::{NSNumber, NSString, ns_string};
 
 use crate::hotkeys::ESCAPE;
-use crate::on_main;
-use crate::target::contains;
+use crate::threads::on_main;
 
 /// A rectangle the user dragged, in points from the top left.
 #[derive(Clone, Copy)]
@@ -29,7 +32,7 @@ pub struct Selection {
 }
 
 /// Called once with the selection, or `None` if cancelled.
-type Finish = fn(MainThreadMarker, Option<Selection>);
+pub type Finish = Arc<dyn Fn(MainThreadMarker, Option<Selection>) + Send + Sync>;
 
 struct OverlayIvars {
     display: u32,
@@ -87,19 +90,16 @@ define_class!(
         }
 
         #[unsafe(method(drawRect:))]
-        fn draw(&self, _dirty: CGRect) {
+        fn draw(&self, dirty: CGRect) {
             NSColor::colorWithWhite_alpha(0.0, 0.4).set();
-            NSRectFillUsingOperation(self.bounds(), NSCompositingOperation::Copy);
+            NSRectFillUsingOperation(dirty, NSCompositingOperation::Copy);
             let rect = self.ivars().rect.get();
             if rect.is_empty() {
                 return;
             }
             // A white frame around a clear hole.
             NSColor::whiteColor().set();
-            let outer = CGRect::new(
-                CGPoint::new(rect.origin.x - 1.0, rect.origin.y - 1.0),
-                CGSize::new(rect.size.width + 2.0, rect.size.height + 2.0),
-            );
+            let outer = CGRectInset(rect, -1.0, -1.0);
             NSRectFillUsingOperation(outer, NSCompositingOperation::Copy);
             NSColor::clearColor().set();
             NSRectFillUsingOperation(rect, NSCompositingOperation::Copy);
@@ -127,14 +127,10 @@ define_class!(
                 self.setNeedsDisplay(true);
                 return;
             }
-            let origin = CGPoint::new(
-                ivars.origin.x + local.origin.x,
-                ivars.origin.y + local.origin.y,
-            );
             let selection = Selection {
                 display: ivars.display,
                 local,
-                global: CGRect::new(origin, local.size),
+                global: CGRectOffset(local, ivars.origin.x, ivars.origin.y),
             };
             self.finish(Some(selection));
         }
@@ -158,7 +154,7 @@ impl OverlayView {
 
     /// Reports after the current event, because the callback removes this view.
     fn finish(&self, selection: Option<Selection>) {
-        let finish = self.ivars().finish;
+        let finish = self.ivars().finish.clone();
         on_main(move |mtm| finish(mtm, selection));
     }
 
@@ -167,10 +163,11 @@ impl OverlayView {
             return;
         };
         let end = self.location(event);
-        let origin = CGPoint::new(start.x.min(end.x), start.y.min(end.y));
-        let size = CGSize::new((start.x - end.x).abs(), (start.y - end.y).abs());
-        self.ivars().rect.set(CGRect::new(origin, size));
-        self.setNeedsDisplay(true);
+        let size = CGSize::new(end.x - start.x, end.y - start.y);
+        let rect = CGRectStandardize(CGRect::new(start, size));
+        let old = self.ivars().rect.replace(rect);
+        // Only what changed, including the white frame: a full screen is a lot of pixels.
+        self.setNeedsDisplayInRect(CGRectInset(CGRectUnion(old, rect), -2.0, -2.0));
     }
 }
 
@@ -195,7 +192,7 @@ impl Overlay {
     pub fn show(mtm: MainThreadMarker, hint: &str, finish: Finish) -> Self {
         let windows: Vec<_> = NSScreen::screens(mtm)
             .iter()
-            .filter_map(|screen| overlay_window(mtm, &screen, hint, finish))
+            .filter_map(|screen| overlay_window(mtm, &screen, hint, finish.clone()))
             .collect();
         for window in &windows {
             window.orderFrontRegardless();
@@ -294,7 +291,7 @@ impl ProgressPanel {
     pub fn show(mtm: MainThreadMarker, area: CGRect, target: &AnyObject) -> Self {
         let screen = NSScreen::screens(mtm)
             .iter()
-            .find(|s| contains(flip(mtm, s.frame()), area.mid()))
+            .find(|s| CGRectContainsPoint(flip(mtm, s.frame()), area.mid()))
             .or(NSScreen::mainScreen(mtm))
             .map_or(CGRect::ZERO, |s| s.visibleFrame());
         let (min, max) = (screen.min(), screen.max());
@@ -316,16 +313,13 @@ impl ProgressPanel {
         let style = NSWindowStyleMask::Titled
             | NSWindowStyleMask::UtilityWindow
             | NSWindowStyleMask::NonactivatingPanel;
-        // SAFETY: the designated initializer, called once on a new object.
-        let window: Retained<NSPanel> = unsafe {
-            msg_send![
-                NSPanel::alloc(mtm),
-                initWithContentRect: CGRect::new(origin, PANEL),
-                styleMask: style,
-                backing: NSBackingStoreType::Buffered,
-                defer: false,
-            ]
-        };
+        let window = NSPanel::initWithContentRect_styleMask_backing_defer(
+            NSPanel::alloc(mtm),
+            CGRect::new(origin, PANEL),
+            style,
+            NSBackingStoreType::Buffered,
+            false,
+        );
         // SAFETY: we own the window through `Retained`, so AppKit must not release it as well.
         unsafe { window.setReleasedWhenClosed(false) };
         window.setTitle(ns_string!("Jhotpot"));

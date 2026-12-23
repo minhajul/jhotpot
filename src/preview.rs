@@ -1,13 +1,14 @@
 //! The preview window: a scrollable picture with Copy, Save PNG, Save PDF and Close.
 
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::sync::Arc;
 
 use block2::RcBlock;
+use dispatch2::MainThreadBound;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSColor, NSEventModifierFlags,
     NSGraphicsContext, NSLineBreakMode, NSModalResponse, NSModalResponseOK, NSPasteboard,
@@ -26,10 +27,32 @@ use crate::capture::{Shot, to_image};
 use crate::export::{self, Format};
 use crate::permissions::{activate, show_error};
 use crate::stitch::Frame;
-use crate::{on_main, preview_closed, run_in_background};
+use crate::threads::{on_main, run_in_background};
 
 const BAR_HEIGHT: f64 = 52.0;
 const BUTTON: CGSize = CGSize::new(96.0, 32.0);
+
+thread_local! {
+    /// Open previews. Main thread only, like everything in them.
+    static OPEN: RefCell<Vec<Retained<Preview>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Shows a finished capture in a new window.
+pub fn show(mtm: MainThreadMarker, shot: Shot) {
+    let preview = Preview::new(mtm, shot);
+    OPEN.with_borrow_mut(|open| open.push(preview.clone()));
+    activate(mtm);
+    let window = &preview.ivars().window;
+    window.makeKeyAndOrderFront(None);
+    window.orderFrontRegardless();
+}
+
+/// Takes the previews off screen while something else is captured, or brings those back.
+pub fn set_all_hidden(hidden: bool) {
+    for preview in OPEN.with_borrow(Vec::clone) {
+        preview.set_hidden(hidden);
+    }
+}
 
 struct PictureIvars {
     frame: Arc<Frame>,
@@ -85,12 +108,11 @@ impl PictureView {
     }
 }
 
-pub struct PreviewIvars {
-    id: usize,
+struct PreviewIvars {
     frame: Arc<Frame>,
     scale: f64,
-    window: OnceCell<Retained<NSWindow>>,
-    status: OnceCell<Retained<NSTextField>>,
+    window: Retained<NSWindow>,
+    status: Retained<NSTextField>,
     /// An export is running or its dialog is open.
     busy: Cell<bool>,
     /// Taken off screen for a capture.
@@ -104,7 +126,7 @@ define_class!(
     #[ivars = PreviewIvars]
     #[name = "JhotpotPreview"]
     /// Owns one preview window and handles its buttons.
-    pub struct Preview;
+    struct Preview;
 
     unsafe impl NSObjectProtocol for Preview {}
 
@@ -112,9 +134,13 @@ define_class!(
     unsafe impl NSWindowDelegate for Preview {
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _: &NSNotification) {
-            // Later, because this object must survive the call it is in.
-            let id = self.ivars().id;
-            on_main(move |_| preview_closed(id));
+            let closed = OPEN.with_borrow_mut(|open| {
+                let index = open.iter().position(|p| std::ptr::eq(&**p, self))?;
+                Some(open.swap_remove(index))
+            });
+            // Released later, because this object must survive the call it is in.
+            let closed = MainThreadBound::new(closed, self.mtm());
+            on_main(move |_| drop(closed));
         }
     }
 
@@ -137,29 +163,15 @@ define_class!(
 
         #[unsafe(method(closePreview:))]
         fn close_preview(&self, _: Option<&AnyObject>) {
-            if let Some(window) = self.window() {
-                window.close();
-            }
+            self.ivars().window.close();
         }
     }
 );
 
 impl Preview {
-    pub fn show(mtm: MainThreadMarker, id: usize, shot: Shot) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker, shot: Shot) -> Retained<Self> {
         let Shot { frame, scale, note } = shot;
         let frame = Arc::new(frame);
-        let this = Self::alloc(mtm).set_ivars(PreviewIvars {
-            id,
-            frame: frame.clone(),
-            scale,
-            window: OnceCell::new(),
-            status: OnceCell::new(),
-            busy: Cell::new(false),
-            hidden: Cell::new(false),
-        });
-        // SAFETY: the designated initializer of NSObject.
-        let this: Retained<Self> = unsafe { msg_send![super(this), init] };
-
         let picture = CGSize::new(frame.width as f64 / scale, frame.height as f64 / scale);
         let screen =
             NSScreen::mainScreen(mtm).map_or(CGSize::new(1280.0, 800.0), |s| s.visibleFrame().size);
@@ -187,24 +199,33 @@ impl Preview {
         };
         window.setTitle(ns_string!("Jhotpot"));
         window.setContentMinSize(CGSize::new(560.0, 240.0));
-        window.setDelegate(Some(ProtocolObject::from_ref(&*this)));
 
+        let status = NSTextField::labelWithString(ns_string!(""), mtm);
+        status.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        status.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        status.setFrame(CGRect::new(
+            CGPoint::new(14.0, 17.0),
+            CGSize::new(size.width - 4.0 * BUTTON.width - 32.0, 18.0),
+        ));
+        status.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+
+        let this = Self::alloc(mtm).set_ivars(PreviewIvars {
+            frame: frame.clone(),
+            scale,
+            window: window.clone(),
+            status: status.clone(),
+            busy: Cell::new(false),
+            hidden: Cell::new(false),
+        });
+        // SAFETY: the designated initializer of NSObject.
+        let this: Retained<Self> = unsafe { msg_send![super(this), init] };
+        window.setDelegate(Some(ProtocolObject::from_ref(&*this)));
         if let Some(content) = window.contentView() {
             let scroll = scroll_view(mtm, frame.clone(), scale, picture, size);
             content.addSubview(&scroll);
             this.add_buttons(mtm, &content, size.width);
-            let status = NSTextField::labelWithString(ns_string!(""), mtm);
-            status.setTextColor(Some(&NSColor::secondaryLabelColor()));
-            status.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-            status.setFrame(CGRect::new(
-                CGPoint::new(14.0, 17.0),
-                CGSize::new(size.width - 4.0 * BUTTON.width - 32.0, 18.0),
-            ));
-            status.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
             content.addSubview(&status);
-            let _ = this.ivars().status.set(status);
         }
-        let _ = this.ivars().window.set(window.clone());
 
         let pixels = format!("{} × {} px", frame.width, frame.height);
         match note {
@@ -215,7 +236,6 @@ impl Preview {
             None => this.set_status(&pixels),
         }
         window.center();
-        this.bring_to_front();
         this
     }
 
@@ -247,25 +267,8 @@ impl Preview {
         }
     }
 
-    pub fn id(&self) -> usize {
-        self.ivars().id
-    }
-
-    fn window(&self) -> Option<&NSWindow> {
-        self.ivars().window.get().map(|w| &**w)
-    }
-
-    fn bring_to_front(&self) {
-        activate(self.mtm());
-        if let Some(window) = self.window() {
-            window.makeKeyAndOrderFront(None);
-            window.orderFrontRegardless();
-        }
-    }
-
-    /// Takes the window off screen while something else is captured.
-    pub fn set_hidden(&self, hidden: bool) {
-        let Some(window) = self.window() else { return };
+    fn set_hidden(&self, hidden: bool) {
+        let window = &self.ivars().window;
         if hidden && window.isVisible() {
             window.orderOut(None);
             self.ivars().hidden.set(true);
@@ -275,11 +278,9 @@ impl Preview {
     }
 
     fn set_status(&self, text: &str) {
-        if let Some(status) = self.ivars().status.get() {
-            let text = NSString::from_str(text);
-            status.setStringValue(&text);
-            status.setToolTip(Some(&text));
-        }
+        let text = NSString::from_str(text);
+        self.ivars().status.setStringValue(&text);
+        self.ivars().status.setToolTip(Some(&text));
     }
 
     /// Shows the outcome of an export.
@@ -299,7 +300,8 @@ impl Preview {
             return;
         }
         self.set_status("Copying…");
-        let (frame, scale, id) = (self.ivars().frame.clone(), self.ivars().scale, self.id());
+        let (frame, scale) = (self.ivars().frame.clone(), self.ivars().scale);
+        let this = MainThreadBound::new(self.retain(), self.mtm());
         run_in_background(move || {
             let data = export::png_data(&frame, scale);
             on_main(move |mtm| {
@@ -313,13 +315,12 @@ impl Preview {
                         .then(|| "Copied.".to_string())
                         .ok_or("The clipboard did not accept the image.".to_string())
                 });
-                report(mtm, id, result);
+                this.get(mtm).finished(result);
             });
         });
     }
 
     fn save(&self, format: Format) {
-        let Some(window) = self.window() else { return };
         if self.ivars().busy.replace(true) {
             return;
         }
@@ -330,7 +331,7 @@ impl Preview {
         if let Some(kind) = UTType::typeWithFilenameExtension(&extension) {
             panel.setAllowedContentTypes(&NSArray::from_retained_slice(&[kind]));
         }
-        let (frame, scale, id) = (self.ivars().frame.clone(), self.ivars().scale, self.id());
+        let this = self.retain();
         let chosen = panel.clone();
         let handler = RcBlock::new(move |response: NSModalResponse| {
             let path = chosen
@@ -338,38 +339,21 @@ impl Preview {
                 .filter(|_| response == NSModalResponseOK)
                 .and_then(|url| url.path());
             let Some(path) = path.map(|p| p.to_string()) else {
-                on_main(move |mtm| report(mtm, id, Ok(String::new())));
-                return;
+                return this.finished(Ok(String::new()));
             };
-            let frame = frame.clone();
-            on_main(move |_| {
-                with_preview(id, |p| p.set_status("Saving…"));
-            });
+            this.set_status("Saving…");
+            let (frame, scale) = (this.ivars().frame.clone(), this.ivars().scale);
+            let this = MainThreadBound::new(this.clone(), this.mtm());
             run_in_background(move || {
                 let path = Path::new(&path);
                 let result = export::save(&frame, scale, format, path).map(|()| {
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
                     format!("Saved “{name}”.")
                 });
-                on_main(move |mtm| report(mtm, id, result));
+                on_main(move |mtm| this.get(mtm).finished(result));
             });
         });
-        panel.beginSheetModalForWindow_completionHandler(window, &handler);
-    }
-}
-
-fn with_preview(id: usize, f: impl FnOnce(&Preview)) -> bool {
-    let preview = crate::find_preview(id);
-    preview.inspect(|p| f(p)).is_some()
-}
-
-/// Reports to the preview, or with an alert if it was closed and something went wrong.
-fn report(mtm: MainThreadMarker, id: usize, result: Result<String, String>) {
-    let error = result.clone().err();
-    if !with_preview(id, |p| p.finished(result))
-        && let Some(message) = error
-    {
-        show_error(mtm, "The capture could not be exported", &message);
+        panel.beginSheetModalForWindow_completionHandler(&self.ivars().window, &handler);
     }
 }
 
