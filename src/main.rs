@@ -4,6 +4,7 @@
 //! worker threads and report back with `on_main`.
 
 mod capture;
+mod drawing;
 mod export;
 mod hotkeys;
 mod overlay;
@@ -24,9 +25,9 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSBeep,
-    NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSSquareStatusItemLength, NSStatusBar,
-    NSStatusItem, NSWorkspace,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+    NSApplicationTerminateReply, NSBeep, NSEventModifierFlags, NSImage, NSMenu, NSMenuItem,
+    NSSquareStatusItemLength, NSStatusBar, NSStatusItem, NSWorkspace,
 };
 use objc2_core_foundation::CGRect;
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString, ns_string};
@@ -90,6 +91,15 @@ define_class!(
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _: &NSNotification) {
             set_up(self.mtm(), self);
+        }
+
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn should_terminate(&self, _: &NSApplication) -> NSApplicationTerminateReply {
+            if preview::may_quit(self.mtm()) {
+                NSApplicationTerminateReply::TerminateNow
+            } else {
+                NSApplicationTerminateReply::TerminateCancel
+            }
         }
     }
 

@@ -251,6 +251,28 @@ fn srgb() -> Option<CFRetained<CGColorSpace>> {
     CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
 }
 
+/// A context that draws into `data`, the pixels of a frame. Must not outlive `data`.
+pub fn bitmap_context(
+    data: &mut [u8],
+    width: usize,
+    height: usize,
+) -> Option<CFRetained<CGContext>> {
+    assert_eq!(data.len(), width * height * 4);
+    // SAFETY: `data` holds `height` rows of `width * 4` bytes, as just checked. Both callers drop
+    // the context before they use `data` again.
+    unsafe {
+        CGBitmapContextCreate(
+            data.as_mut_ptr().cast(),
+            width,
+            height,
+            8,
+            width * 4,
+            srgb().as_deref(),
+            BITMAP_INFO,
+        )
+    }
+}
+
 fn to_frame(image: &CGImage, crop: Option<PixelRect>) -> Result<Frame, CaptureError> {
     let cropped = crop.and_then(|c| {
         let origin = CGPoint::new(c.x as f64, c.y as f64);
@@ -264,19 +286,9 @@ fn to_frame(image: &CGImage, crop: Option<PixelRect>) -> Result<Frame, CaptureEr
     };
     let (width, height) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
     let mut data = vec![0u8; width * height * 4];
-    // SAFETY: `data` holds `height` rows of `width * 4` bytes and outlives the context, which is
-    // released at the end of this block.
-    unsafe {
-        let context = CGBitmapContextCreate(
-            data.as_mut_ptr().cast(),
-            width,
-            height,
-            8,
-            width * 4,
-            srgb().as_deref(),
-            BITMAP_INFO,
-        )
-        .ok_or("There is not enough memory for the image.")?;
+    {
+        let context = bitmap_context(&mut data, width, height)
+            .ok_or("There is not enough memory for the image.")?;
         CGContext::set_blend_mode(Some(&context), CGBlendMode::Copy);
         let size = CGSize::new(width as f64, height as f64);
         CGContext::draw_image(

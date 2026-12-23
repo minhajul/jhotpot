@@ -1,7 +1,9 @@
 //! Privacy permissions and the alerts that explain them.
 
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSApplication, NSWorkspace};
+use objc2_app_kit::{
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSApplication, NSWorkspace,
+};
 use objc2_application_services::{
     AXIsProcessTrusted, AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt,
 };
@@ -100,6 +102,14 @@ fn make_alert(mtm: MainThreadMarker, title: &str, text: &str) -> objc2::rc::Reta
     alert.setMessageText(&NSString::from_str(title));
     alert.setInformativeText(&NSString::from_str(text));
     alert
+}
+
+/// Asks a question. `action` is the button that agrees; Cancel is the default.
+pub fn confirm(mtm: MainThreadMarker, title: &str, text: &str, action: &str) -> bool {
+    let alert = make_alert(mtm, title, text);
+    alert.addButtonWithTitle(ns_string!("Cancel"));
+    alert.addButtonWithTitle(&NSString::from_str(action));
+    alert.runModal() == NSAlertSecondButtonReturn
 }
 
 pub fn show_error(mtm: MainThreadMarker, title: &str, text: &str) {

@@ -1,4 +1,4 @@
-//! The preview window: a scrollable picture with Copy, Save PNG, Save PDF and Close.
+//! The preview window: the picture, drawing tools above it, and Copy, Save and Close below it.
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
@@ -11,26 +11,56 @@ use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSColor, NSEventModifierFlags,
-    NSGraphicsContext, NSLineBreakMode, NSModalResponse, NSModalResponseOK, NSPasteboard,
-    NSPasteboardTypePNG, NSSavePanel, NSScreen, NSScrollView, NSTextField, NSView, NSWindow,
-    NSWindowDelegate, NSWindowStyleMask,
+    NSFontWeightRegular, NSImage, NSImageSymbolConfiguration, NSLineBreakMode, NSModalResponse,
+    NSModalResponseOK, NSPasteboard, NSPasteboardTypePNG, NSSavePanel, NSScreen, NSScrollView,
+    NSSegmentSwitchTracking, NSSegmentedControl, NSTextField, NSView, NSWindow, NSWindowDelegate,
+    NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_core_graphics::CGContext;
 use objc2_foundation::{
     NSArray, NSData, NSDate, NSDateFormatter, NSLocale, NSNotification, NSObject, NSObjectProtocol,
     NSString, ns_string,
 };
 use objc2_uniform_type_identifiers::UTType;
 
-use crate::capture::{Shot, to_image};
+use crate::capture::Shot;
+use crate::drawing::{self, Color, Mark, PictureView, Style, Tool};
 use crate::export::{self, Format};
-use crate::permissions::{activate, show_error};
+use crate::permissions::{activate, confirm, show_error};
 use crate::stitch::Frame;
 use crate::threads::{on_main, run_in_background};
 
 const BAR_HEIGHT: f64 = 52.0;
+const TOOLBAR_HEIGHT: f64 = 44.0;
+const MIN_WIDTH: f64 = 700.0;
 const BUTTON: CGSize = CGSize::new(96.0, 32.0);
+
+/// The first choice puts the tools away.
+const TOOLS: [(&str, &str, Option<Tool>); 6] = [
+    ("cursorarrow", "No tool", None),
+    ("arrow.up.right", "Arrow", Some(Tool::Arrow)),
+    ("rectangle", "Rectangle", Some(Tool::Rectangle)),
+    ("scribble", "Pen", Some(Tool::Pen)),
+    ("textformat", "Text", Some(Tool::Text)),
+    ("rectangle.fill", "Hide with a black box", Some(Tool::Hide)),
+];
+const COLORS: [(&str, Color); 6] = [
+    ("Red", (0.90, 0.16, 0.14)),
+    ("Yellow", (1.00, 0.78, 0.00)),
+    ("Green", (0.13, 0.65, 0.30)),
+    ("Blue", (0.05, 0.42, 0.95)),
+    ("Black", (0.00, 0.00, 0.00)),
+    ("White", (1.00, 1.00, 1.00)),
+];
+const WIDTHS: [(&str, f64); 3] = [("Thin", 2.0), ("Medium", 4.0), ("Thick", 7.0)];
+
+/// The rows of choices in the toolbar, used as their tags.
+#[derive(Clone, Copy)]
+enum Row {
+    Tool,
+    Color,
+    Width,
+}
 
 thread_local! {
     /// Open previews. Main thread only, like everything in them.
@@ -54,65 +84,16 @@ pub fn set_all_hidden(hidden: bool) {
     }
 }
 
-struct PictureIvars {
-    frame: Arc<Frame>,
-    scale: f64,
-}
-
-define_class!(
-    // SAFETY: NSView allows subclassing, and there is no Drop.
-    #[unsafe(super(NSView))]
-    #[thread_kind = MainThreadOnly]
-    #[ivars = PictureIvars]
-    #[name = "JhotpotPictureView"]
-    struct PictureView;
-
-    // The signatures match those of NSView.
-    impl PictureView {
-        #[unsafe(method(isFlipped))]
-        fn is_flipped(&self) -> bool {
-            true
-        }
-
-        #[unsafe(method(drawRect:))]
-        fn draw(&self, dirty: CGRect) {
-            self.draw_rows(dirty);
-        }
-    }
-);
-
-impl PictureView {
-    /// Draws only the rows that are needed, so a very tall picture stays cheap.
-    fn draw_rows(&self, dirty: CGRect) {
-        let PictureIvars { frame, scale } = self.ivars();
-        let first = (dirty.min().y * scale).floor().max(0.0) as usize;
-        let last = ((dirty.max().y * scale).ceil().max(0.0) as usize).min(frame.height);
-        if first >= last {
-            return;
-        }
-        let (Some(image), Some(context)) = (
-            to_image(frame, first, last - first),
-            NSGraphicsContext::currentContext(),
-        ) else {
-            return;
-        };
-        let context = context.CGContext();
-        let context = Some(&*context);
-        let size = CGSize::new(frame.width as f64 / scale, (last - first) as f64 / scale);
-        // CoreGraphics draws images upside down in a flipped view.
-        CGContext::save_g_state(context);
-        CGContext::translate_ctm(context, 0.0, last as f64 / scale);
-        CGContext::scale_ctm(context, 1.0, -1.0);
-        CGContext::draw_image(context, CGRect::new(CGPoint::ZERO, size), Some(&image));
-        CGContext::restore_g_state(context);
-    }
-}
-
 struct PreviewIvars {
     frame: Arc<Frame>,
     scale: f64,
     window: Retained<NSWindow>,
     status: Retained<NSTextField>,
+    picture: Retained<PictureView>,
+    color: Cell<Color>,
+    width: Cell<f64>,
+    /// Revision of the drawing in the last export.
+    exported: Cell<usize>,
     /// An export is running or its dialog is open.
     busy: Cell<bool>,
     /// Taken off screen for a capture.
@@ -132,6 +113,11 @@ define_class!(
 
     // SAFETY: the signature matches the protocol.
     unsafe impl NSWindowDelegate for Preview {
+        #[unsafe(method(windowShouldClose:))]
+        fn window_should_close(&self, _: &NSWindow) -> bool {
+            !self.has_unsaved_marks() || confirm_discard(self.mtm(), "Close")
+        }
+
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _: &NSNotification) {
             let closed = OPEN.with_borrow_mut(|open| {
@@ -163,7 +149,37 @@ define_class!(
 
         #[unsafe(method(closePreview:))]
         fn close_preview(&self, _: Option<&AnyObject>) {
-            self.ivars().window.close();
+            // Unlike `close`, this asks `windowShouldClose:` first.
+            self.ivars().window.performClose(None);
+        }
+
+        #[unsafe(method(undoMark:))]
+        fn undo_mark(&self, _: Option<&AnyObject>) {
+            self.ivars().picture.undo();
+        }
+
+        #[unsafe(method(redoMark:))]
+        fn redo_mark(&self, _: Option<&AnyObject>) {
+            self.ivars().picture.redo();
+        }
+
+        #[unsafe(method(chooseStyle:))]
+        fn choose_style(&self, control: &NSSegmentedControl) {
+            let ivars = self.ivars();
+            let index = control.selectedSegment().max(0) as usize;
+            let row = control.tag();
+            if row == Row::Tool as isize {
+                return ivars.picture.set_tool(TOOLS[index].2);
+            }
+            if row == Row::Color as isize {
+                ivars.color.set(COLORS[index].1);
+            } else {
+                ivars.width.set(WIDTHS[index].1);
+            }
+            ivars.picture.set_style(Style {
+                color: ivars.color.get(),
+                width: ivars.width.get(),
+            });
         }
     }
 );
@@ -177,8 +193,9 @@ impl Preview {
             NSScreen::mainScreen(mtm).map_or(CGSize::new(1280.0, 800.0), |s| s.visibleFrame().size);
         // Room for a scrollbar next to a tall picture.
         let size = CGSize::new(
-            (picture.width + 16.0).clamp(560.0, (screen.width * 0.85).max(560.0)),
-            (picture.height + BAR_HEIGHT).clamp(320.0, (screen.height * 0.85).max(320.0)),
+            (picture.width + 16.0).clamp(MIN_WIDTH, (screen.width * 0.85).max(MIN_WIDTH)),
+            (picture.height + BAR_HEIGHT + TOOLBAR_HEIGHT)
+                .clamp(320.0, (screen.height * 0.85).max(320.0)),
         );
         let style = NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable
@@ -198,7 +215,7 @@ impl Preview {
             window
         };
         window.setTitle(ns_string!("Jhotpot"));
-        window.setContentMinSize(CGSize::new(560.0, 240.0));
+        window.setContentMinSize(CGSize::new(MIN_WIDTH, 280.0));
 
         let status = NSTextField::labelWithString(ns_string!(""), mtm);
         status.setTextColor(Some(&NSColor::secondaryLabelColor()));
@@ -209,11 +226,17 @@ impl Preview {
         ));
         status.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
 
+        let (color, width) = (COLORS[0].1, WIDTHS[1].1);
+        let picture = PictureView::new(mtm, frame.clone(), scale, Style { color, width });
         let this = Self::alloc(mtm).set_ivars(PreviewIvars {
             frame: frame.clone(),
             scale,
             window: window.clone(),
             status: status.clone(),
+            picture: picture.clone(),
+            color: Cell::new(color),
+            width: Cell::new(width),
+            exported: Cell::new(0),
             busy: Cell::new(false),
             hidden: Cell::new(false),
         });
@@ -221,8 +244,8 @@ impl Preview {
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         window.setDelegate(Some(ProtocolObject::from_ref(&*this)));
         if let Some(content) = window.contentView() {
-            let scroll = scroll_view(mtm, frame.clone(), scale, picture, size);
-            content.addSubview(&scroll);
+            content.addSubview(&scroll_view(mtm, &picture, size));
+            this.add_tools(mtm, &content, size);
             this.add_buttons(mtm, &content, size.width);
             content.addSubview(&status);
         }
@@ -235,6 +258,7 @@ impl Preview {
             }
             None => this.set_status(&pixels),
         }
+        window.makeFirstResponder(Some(&picture));
         window.center();
         this
     }
@@ -264,6 +288,81 @@ impl Preview {
             button.setFrame(CGRect::new(CGPoint::new(x, 10.0), BUTTON));
             button.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
             content.addSubview(&button);
+        }
+    }
+
+    /// The row above the picture.
+    fn add_tools(&self, mtm: MainThreadMarker, content: &NSView, window: CGSize) {
+        let tools = choices(
+            mtm,
+            self,
+            Row::Tool,
+            &TOOLS.map(|(image, name, _)| symbol(image, name)),
+            &TOOLS.map(|(_, name, _)| name),
+        );
+        let colors = choices(
+            mtm,
+            self,
+            Row::Color,
+            &COLORS.each_ref().map(swatch),
+            &COLORS.map(|(name, _)| name),
+        );
+        let widths = choices(
+            mtm,
+            self,
+            Row::Width,
+            &WIDTHS.each_ref().map(dot),
+            &WIDTHS.map(|(name, _)| name),
+        );
+        widths.setSelectedSegment(1);
+        let [undo, redo] = [
+            // An upper case key means that Shift is held.
+            ("arrow.uturn.backward", "Undo", sel!(undoMark:), "z"),
+            ("arrow.uturn.forward", "Redo", sel!(redoMark:), "Z"),
+        ]
+        .map(|(image, name, action, key)| {
+            // SAFETY: as for the buttons below the picture.
+            let button = unsafe {
+                NSButton::buttonWithImage_target_action(
+                    &symbol(image, name),
+                    Some(self),
+                    Some(action),
+                    mtm,
+                )
+            };
+            button.setToolTip(Some(&NSString::from_str(name)));
+            button.setKeyEquivalent(&NSString::from_str(key));
+            button.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+            button
+        });
+
+        let mut x = 14.0;
+        let views: [&NSView; 5] = [&tools, &colors, &widths, &undo, &redo];
+        for (view, gap) in views.into_iter().zip([14.0, 14.0, 14.0, 4.0, 0.0]) {
+            let size = view.frame().size;
+            let y = window.height - (TOOLBAR_HEIGHT + size.height) / 2.0;
+            view.setFrameOrigin(CGPoint::new(x, y));
+            view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
+            content.addSubview(view);
+            x += size.width + gap;
+        }
+    }
+
+    fn has_unsaved_marks(&self) -> bool {
+        let ivars = self.ivars();
+        ivars.picture.has_unsaved_marks(ivars.exported.get())
+    }
+
+    /// What an export needs, ready to be sent to a worker thread.
+    fn start_export(&self) -> Export {
+        let ivars = self.ivars();
+        let (marks, revision) = ivars.picture.marks();
+        Export {
+            preview: MainThreadBound::new(self.retain(), self.mtm()),
+            frame: ivars.frame.clone(),
+            scale: ivars.scale,
+            marks,
+            revision,
         }
     }
 
@@ -300,10 +399,11 @@ impl Preview {
             return;
         }
         self.set_status("Copying…");
-        let (frame, scale) = (self.ivars().frame.clone(), self.ivars().scale);
-        let this = MainThreadBound::new(self.retain(), self.mtm());
+        let export = self.start_export();
         run_in_background(move || {
-            let data = export::png_data(&frame, scale);
+            let data = export
+                .picture()
+                .and_then(|frame| export::png_data(&frame, export.scale));
             on_main(move |mtm| {
                 let result = data.and_then(|data| {
                     let pasteboard = NSPasteboard::generalPasteboard();
@@ -315,7 +415,7 @@ impl Preview {
                         .then(|| "Copied.".to_string())
                         .ok_or("The clipboard did not accept the image.".to_string())
                 });
-                this.get(mtm).finished(result);
+                export.finish(mtm, result);
             });
         });
     }
@@ -342,35 +442,71 @@ impl Preview {
                 return this.finished(Ok(String::new()));
             };
             this.set_status("Saving…");
-            let (frame, scale) = (this.ivars().frame.clone(), this.ivars().scale);
-            let this = MainThreadBound::new(this.clone(), this.mtm());
+            let export = this.start_export();
             run_in_background(move || {
                 let path = Path::new(&path);
-                let result = export::save(&frame, scale, format, path).map(|()| {
+                let saved = export
+                    .picture()
+                    .and_then(|frame| export::save(&frame, export.scale, format, path));
+                let result = saved.map(|()| {
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
                     format!("Saved “{name}”.")
                 });
-                on_main(move |mtm| this.get(mtm).finished(result));
+                on_main(move |mtm| export.finish(mtm, result));
             });
         });
         panel.beginSheetModalForWindow_completionHandler(&self.ivars().window, &handler);
     }
 }
 
-fn scroll_view(
-    mtm: MainThreadMarker,
+/// An export in progress, with the drawing as it was when it started.
+struct Export {
+    preview: MainThreadBound<Retained<Preview>>,
     frame: Arc<Frame>,
     scale: f64,
-    picture: CGSize,
+    marks: Vec<Mark>,
+    revision: usize,
+}
+
+impl Export {
+    /// The picture with the drawing on it.
+    fn picture(&self) -> Result<Arc<Frame>, String> {
+        drawing::flatten(&self.frame, self.scale, &self.marks)
+    }
+
+    fn finish(self, mtm: MainThreadMarker, result: Result<String, String>) {
+        let preview = self.preview.get(mtm);
+        if result.is_ok() {
+            preview.ivars().exported.set(self.revision);
+        }
+        preview.finished(result);
+    }
+}
+
+/// Asks before drawings are lost.
+fn confirm_discard(mtm: MainThreadMarker, action: &str) -> bool {
+    confirm(
+        mtm,
+        "Your drawings are not saved",
+        "Copy or save the picture to keep them.",
+        &format!("{action} Anyway"),
+    )
+}
+
+/// Whether the app may quit. Asks if that would lose drawings.
+pub fn may_quit(mtm: MainThreadMarker) -> bool {
+    let previews = OPEN.with_borrow(Vec::clone);
+    !previews.iter().any(|p| p.has_unsaved_marks()) || confirm_discard(mtm, "Quit")
+}
+
+fn scroll_view(
+    mtm: MainThreadMarker,
+    picture: &PictureView,
     window: CGSize,
 ) -> Retained<NSScrollView> {
-    let view = PictureView::alloc(mtm).set_ivars(PictureIvars { frame, scale });
-    let bounds = CGRect::new(CGPoint::ZERO, picture);
-    // SAFETY: the designated initializer of NSView.
-    let view: Retained<PictureView> = unsafe { msg_send![super(view), initWithFrame: bounds] };
     let area = CGRect::new(
         CGPoint::new(0.0, BAR_HEIGHT),
-        CGSize::new(window.width, window.height - BAR_HEIGHT),
+        CGSize::new(window.width, window.height - BAR_HEIGHT - TOOLBAR_HEIGHT),
     );
     let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), area);
     scroll.setAutoresizingMask(
@@ -380,8 +516,68 @@ fn scroll_view(
     scroll.setHasHorizontalScroller(true);
     scroll.setAutohidesScrollers(true);
     scroll.setBackgroundColor(&NSColor::underPageBackgroundColor());
-    scroll.setDocumentView(Some(&view));
+    scroll.setDocumentView(Some(picture));
     scroll
+}
+
+/// A row of choices of which one is selected, such as the tools. The tag tells the rows apart.
+fn choices(
+    mtm: MainThreadMarker,
+    target: &Preview,
+    row: Row,
+    images: &[Retained<NSImage>],
+    names: &[&str],
+) -> Retained<NSSegmentedControl> {
+    // SAFETY: the target implements `chooseStyle:` and outlives the window with the control.
+    let control = unsafe {
+        NSSegmentedControl::segmentedControlWithImages_trackingMode_target_action(
+            &NSArray::from_retained_slice(images),
+            NSSegmentSwitchTracking::SelectOne,
+            Some(target),
+            Some(sel!(chooseStyle:)),
+            mtm,
+        )
+    };
+    control.setTag(row as isize);
+    for (i, name) in names.iter().enumerate() {
+        control.setToolTip_forSegment(Some(&NSString::from_str(name)), i as isize);
+    }
+    control.setSelectedSegment(0);
+    control
+}
+
+fn symbol(name: &str, description: &str) -> Retained<NSImage> {
+    NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str(name),
+        Some(&NSString::from_str(description)),
+    )
+    .unwrap_or_default()
+}
+
+fn swatch(&(name, (r, g, b)): &(&str, Color)) -> Retained<NSImage> {
+    let color = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0);
+    let palette = NSArray::from_retained_slice(&[color]);
+    circle(
+        name,
+        &NSImageSymbolConfiguration::configurationWithPaletteColors(&palette),
+    )
+}
+
+/// A dot that grows with the line width.
+fn dot(&(name, width): &(&str, f64)) -> Retained<NSImage> {
+    // SAFETY: the weight is a constant.
+    let weight = unsafe { NSFontWeightRegular };
+    circle(
+        name,
+        &NSImageSymbolConfiguration::configurationWithPointSize_weight(3.0 + width * 1.5, weight),
+    )
+}
+
+fn circle(name: &str, configuration: &NSImageSymbolConfiguration) -> Retained<NSImage> {
+    let image = symbol("circle.fill", name);
+    image
+        .imageWithSymbolConfiguration(configuration)
+        .unwrap_or(image)
 }
 
 /// For example `Jhotpot 2026-12-23 at 11.47.00`.
