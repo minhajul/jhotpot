@@ -13,6 +13,7 @@ mod page;
 mod permissions;
 mod preview;
 mod settings;
+mod sheet;
 mod stitch;
 mod target;
 mod threads;

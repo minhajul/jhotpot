@@ -6,22 +6,17 @@ use std::process::Command;
 use std::time::Duration;
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Sel};
+use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{
-    NSApplication, NSBackingStoreType, NSButton, NSColor, NSImageView, NSTextField, NSWindow,
-    NSWindowStyleMask, NSWindowTitleVisibility,
-};
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_app_kit::{NSApplication, NSButton, NSColor, NSTextField, NSWindow};
+use objc2_core_foundation::CGSize;
 use objc2_foundation::{NSBundle, NSObject, NSObjectProtocol, NSString, NSUserDefaults, ns_string};
 
 use crate::hotkeys::{ENTIRE_PAGE, SELECTION, VISIBLE_PART};
 use crate::look::{self, Card};
 use crate::permissions::{Permission, activate, show_error};
+use crate::sheet::{INNER, Sheet, add_right, button};
 use crate::threads::later;
-
-const WIDTH: f64 = 520.0;
-const MARGIN: f64 = 28.0;
 
 /// One permission in the window.
 struct Row {
@@ -73,13 +68,6 @@ fn start_over(&self, _: Option<&AnyObject>) {
         #[unsafe(method(reopen:))]
         fn reopen(&self, _: Option<&AnyObject>) {
             reopen_app(self.mtm());
-        }
-
-        #[unsafe(method(done:))]
-        fn done(&self, _: Option<&AnyObject>) {
-            if let Some(window) = self.ivars().window.get() {
-                window.close();
-            }
         }
     }
 );
@@ -154,34 +142,13 @@ impl Controller {
         let this = Self::alloc(mtm).set_ivars(Ivars::default());
         // SAFETY: the designated initializer of NSObject.
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
-        let label = NSColor::labelColor();
-        let quiet = NSColor::secondaryLabelColor();
-        let content = CGSize::new(WIDTH, 640.0);
-        let page = Card::new(mtm, content, &NSColor::windowBackgroundColor(), 0.0);
-        let width = WIDTH - 2.0 * MARGIN;
-
-        let logo = NSImageView::imageViewWithImage(&look::logo(), mtm);
-        logo.setFrameSize(CGSize::new(56.0, 56.0));
-        page.add(&logo, MARGIN, 44.0);
-        let title = look::label(
+        let mut sheet = Sheet::new(
             mtm,
             "The whole page, in one screenshot.",
-            22.0,
-            look::bold(),
-            &label,
-        );
-        page.add(&title, MARGIN, 114.0);
-        let intro = paragraph(
-            mtm,
             "macOS asks for your permission before an app may see or scroll other apps. \
              Pictures stay on this Mac: Jhotpot never uses the network.",
-            13.0,
-            width,
-            &quiet,
         );
-        page.add(&intro, MARGIN, 148.0);
-
-        let mut y = 148.0 + intro.frame().size.height + 20.0;
+        let text = NSColor::labelColor();
         let mut rows = Vec::new();
         for (i, (permission, name, reason)) in [
             (
@@ -200,24 +167,13 @@ impl Controller {
         .into_iter()
         .enumerate()
         {
-            let size = CGSize::new(width, 82.0);
-            let surface = label.colorWithAlphaComponent(0.06);
-            let card = Card::new(mtm, size, &surface, 12.0);
-            card.add(
-                &look::label(mtm, name, 14.0, look::semibold(), &label),
-                16.0,
-                14.0,
-            );
-            let reason = paragraph(mtm, reason, 12.0, width - 150.0, &quiet);
-            card.add(&reason, 16.0, 36.0);
-            let status = look::label(mtm, "✓ Allowed", 13.0, look::semibold(), &label);
-            let x = width - 16.0 - status.frame().size.width;
-            card.add(&status, x, 15.0);
-            let allow = this.button("Allow…", sel!(allow:), i);
-            card.add(&allow, width - 14.0 - allow.frame().size.width, 12.0);
-
-            page.add(&card, MARGIN, y);
-            y += size.height + 10.0;
+            let card = sheet.card(82.0);
+            sheet.name(&card, 0.0, name, reason);
+            let status = look::label(mtm, "✓ Allowed", 13.0, look::semibold(), &text);
+            add_right(&card, &status, 24.0);
+            let allow = button(mtm, "Allow…", &this, sel!(allow:));
+            allow.setTag(i as isize);
+            add_right(&card, &allow, 24.0);
             rows.push(Row {
                 permission,
                 status,
@@ -226,14 +182,10 @@ impl Controller {
         }
         this.ivars().rows.replace(rows);
 
-        let help = Card::new(mtm, CGSize::new(width, 32.0), &NSColor::clearColor(), 0.0);
-        let question = "Already on in System Settings?";
-        help.add(
-            &look::label(mtm, question, 12.0, look::regular(), &quiet),
-            16.0,
-            8.0,
-        );
-        let mut x = width;
+        let help = Card::new(mtm, CGSize::new(INNER, 32.0), &NSColor::clearColor(), 0.0);
+        let question = sheet.paragraph("Already on in System Settings?", 12.0, 220.0);
+        help.add(&question, 16.0, 8.0);
+        let mut x = INNER;
         for (title, action, tip) in [
             (
                 "Start Over",
@@ -246,78 +198,29 @@ impl Controller {
                 "Screen Recording only takes effect after that",
             ),
         ] {
-            let button = this.button(title, action, 0);
+            let button = button(mtm, title, &this, action);
             button.setToolTip(Some(&NSString::from_str(tip)));
             x -= button.frame().size.width;
             help.add(&button, x, 0.0);
             x -= 6.0;
         }
-        page.add(&help, MARGIN, y);
+        sheet.add(&help, 0.0);
         let _ = this.ivars().help.set(help);
-        y += 56.0;
+        sheet.space(56.0);
+
         for (name, shortcut) in [
             ("Entire page", &ENTIRE_PAGE),
             ("Visible part of a window", &VISIBLE_PART),
             ("Selection", &SELECTION),
         ] {
-            let keys = look::label(
-                mtm,
-                &format!("⇧ ⌘ {}", shortcut.key),
-                13.0,
-                look::semibold(),
-                &label,
-            );
-            page.add(&keys, MARGIN, y);
-            page.add(
-                &look::label(mtm, name, 13.0, look::regular(), &label),
-                MARGIN + 72.0,
-                y,
-            );
-            y += 24.0;
+            let keys = format!("⇧ ⌘ {}", shortcut.key);
+            sheet.add(&look::label(mtm, &keys, 13.0, look::semibold(), &text), 0.0);
+            sheet.add(&look::label(mtm, name, 13.0, look::regular(), &text), 72.0);
+            sheet.space(24.0);
         }
-        let done = this.button("Done", sel!(done:), 0);
-        done.setKeyEquivalent(ns_string!("\r"));
-        done.setFrameSize(CGSize::new(92.0, 32.0));
-        page.add(&done, WIDTH - MARGIN - 92.0, y - 32.0);
-        let size = CGSize::new(WIDTH, y + 20.0);
-        page.setFrameSize(size);
-
-        // SAFETY: the designated initializer, called once on a new object. We own the window
-        // through `Retained`, so AppKit must not release it as well.
-        let window = unsafe {
-            let window = NSWindow::initWithContentRect_styleMask_backing_defer(
-                NSWindow::alloc(mtm),
-                CGRect::new(CGPoint::ZERO, size),
-                NSWindowStyleMask::Titled
-                    | NSWindowStyleMask::Closable
-                    | NSWindowStyleMask::FullSizeContentView,
-                NSBackingStoreType::Buffered,
-                false,
-            );
-            window.setReleasedWhenClosed(false);
-            window
-        };
-        window.setTitle(ns_string!("Welcome to Jhotpot"));
-        window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
-        window.setTitlebarAppearsTransparent(true);
-        window.setContentView(Some(&page));
-        window.center();
+        let window = sheet.into_window("Welcome to Jhotpot");
         let _ = this.ivars().window.set(window);
         this
-    }
-
-    fn button(&self, title: &str, action: Sel, row: usize) -> Retained<NSButton> {
-        // SAFETY: this object implements the actions and is never released.
-        let button = unsafe {
-            NSButton::buttonWithTitle_target_action(
-                &NSString::from_str(title),
-                Some(self),
-                Some(action),
-                self.mtm(),
-            )
-        };
-        button.setTag(row as isize);
-        button
     }
 
     /// Permissions that are still missing although the user was asked.
@@ -338,20 +241,4 @@ impl Controller {
             help.setHidden(self.refused().is_empty());
         }
     }
-}
-
-fn paragraph(
-    mtm: MainThreadMarker,
-    text: &str,
-    size: f64,
-    width: f64,
-    color: &NSColor,
-) -> Retained<NSTextField> {
-    let label = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
-    label.setFont(Some(&look::font(size, look::regular())));
-    label.setTextColor(Some(color));
-    label.setSelectable(false);
-    let height = label.sizeThatFits(CGSize::new(width, 400.0)).height;
-    label.setFrameSize(CGSize::new(width, height));
-    label
 }

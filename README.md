@@ -153,6 +153,7 @@ cargo fmt --check
 | `src/preview.rs`     | Preview window and its toolbar                         |
 | `src/viewer.rs`      | Centring, map and warning strip of the preview         |
 | `src/welcome.rs`     | Permissions and shortcuts window                       |
+| `src/sheet.rs`       | Shared layout of the welcome window and the settings   |
 | `src/look.rs`        | Colours, symbol and shared pieces of the interface     |
 | `src/drawing.rs`     | Drawing on a picture                                   |
 | `src/settings.rs`    | Settings and their window                              |

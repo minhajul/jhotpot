@@ -9,18 +9,19 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBackingStoreType, NSButton, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSFont,
-    NSLineBreakMode, NSModalResponseOK, NSOpenPanel, NSPopUpButton, NSTextAlignment, NSTextField,
-    NSView, NSWindow, NSWindowStyleMask,
+    NSButton, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSLineBreakMode,
+    NSModalResponseOK, NSOpenPanel, NSPopUpButton, NSSwitch, NSTextField, NSView, NSWindow,
 };
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CGRect, CGSize};
 use objc2_foundation::{
     NSArray, NSObject, NSObjectProtocol, NSString, NSURL, NSUserDefaults, ns_string,
 };
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
 use crate::export::{Format, Paper};
+use crate::look::Card;
 use crate::permissions::{activate, show_error};
+use crate::sheet::{INNER, Sheet, add_right, button};
 
 /// What happens to a finished capture.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -34,8 +35,8 @@ pub enum After {
 impl After {
     const ALL: [(Self, &str); 3] = [
         (Self::Preview, "Show a preview"),
-        (Self::Copy, "Copy it to the clipboard"),
-        (Self::Save, "Save it to the folder below"),
+        (Self::Copy, "Copy to the clipboard"),
+        (Self::Save, "Save to a folder"),
     ];
 }
 
@@ -140,10 +141,11 @@ pub struct Controls {
     after: Retained<NSPopUpButton>,
     format: Retained<NSPopUpButton>,
     folder: Retained<NSTextField>,
+    choose: Retained<NSButton>,
     paper: Retained<NSPopUpButton>,
-    only_page: Retained<NSButton>,
-    slow_pages: Retained<NSButton>,
-    login: Retained<NSButton>,
+    only_page: Retained<NSSwitch>,
+    slow_pages: Retained<NSSwitch>,
+    login: Retained<NSSwitch>,
 }
 
 define_class!(
@@ -162,6 +164,7 @@ define_class!(
         #[unsafe(method(settingChanged:))]
         fn setting_changed(&self, _: Option<&AnyObject>) {
             self.read().store();
+            self.enable_what_counts();
         }
 
         #[unsafe(method(chooseFolder:))]
@@ -213,11 +216,11 @@ pub fn window() -> Option<Retained<NSWindow>> {
     WINDOW.with(|w| w.get().map(|c| c.controls().window.clone()))
 }
 
-fn is_on(button: &NSButton) -> bool {
+fn is_on(button: &NSSwitch) -> bool {
     button.state() == NSControlStateValueOn
 }
 
-fn set_on(button: &NSButton, on: bool) {
+fn set_on(button: &NSSwitch, on: bool) {
     button.setState(if on {
         NSControlStateValueOn
     } else {
@@ -225,81 +228,34 @@ fn set_on(button: &NSButton, on: bool) {
     });
 }
 
-const SIZE: CGSize = CGSize::new(480.0, 350.0);
-/// Left edge of the controls; their labels end just before it.
-const COLUMN: f64 = 138.0;
+/// Heights of a row with an explanation and of one without.
+const TALL: f64 = 62.0;
+const SHORT: f64 = 46.0;
 
-/// Places views from the top of the window down.
-struct Layout<'a> {
-    mtm: MainThreadMarker,
-    target: &'a Controller,
-    content: Retained<NSView>,
+/// Fills a card with rows from the top down, with a line between them.
+struct Rows<'a> {
+    sheet: &'a Sheet,
+    card: Retained<Card>,
     y: f64,
 }
 
-impl Layout<'_> {
-    fn place(&self, view: &NSView, x: f64, width: f64, height: f64) {
-        let origin = CGPoint::new(x, self.y - height);
-        view.setFrame(CGRect::new(origin, CGSize::new(width, height)));
-        self.content.addSubview(view);
-    }
-
-    /// Text starts at the top of its frame; this lines it up with the control beside it.
-    fn place_text(&self, label: &NSTextField, x: f64, width: f64) {
-        let origin = CGPoint::new(x, self.y - 21.0);
-        label.setFrame(CGRect::new(origin, CGSize::new(width, 17.0)));
-        self.content.addSubview(label);
-    }
-
-    fn label(&self, text: &str) {
-        let label = NSTextField::labelWithString(&NSString::from_str(text), self.mtm);
-        label.setAlignment(NSTextAlignment::Right);
-        self.place_text(&label, 16.0, COLUMN - 24.0);
-    }
-
-    fn popup(&mut self, name: &str, choices: &[&str], selected: isize) -> Retained<NSPopUpButton> {
-        self.label(name);
-        let popup = NSPopUpButton::initWithFrame_pullsDown(
-            NSPopUpButton::alloc(self.mtm),
-            CGRect::ZERO,
-            false,
-        );
-        let titles: Vec<_> = choices.iter().map(|c| NSString::from_str(c)).collect();
-        popup.addItemsWithTitles(&NSArray::from_retained_slice(&titles));
-        popup.selectItemAtIndex(selected);
-        // SAFETY: the target implements the action and is never released.
-        unsafe {
-            popup.setTarget(Some(self.target));
-            popup.setAction(Some(sel!(settingChanged:)));
+impl Rows<'_> {
+    /// Adds a row and returns its explanation.
+    fn add(&mut self, name: &str, about: &str, control: &NSView) -> Retained<NSTextField> {
+        let height = if about.is_empty() { SHORT } else { TALL };
+        if self.y > 0.0 {
+            let mtm = control.mtm();
+            let line = CGSize::new(INNER - 32.0, 1.0);
+            self.card.add(
+                &Card::new(mtm, line, &NSColor::separatorColor(), 0.0),
+                16.0,
+                self.y,
+            );
         }
-        self.place(&popup, COLUMN, 240.0, 25.0);
-        self.y -= 34.0;
-        popup
-    }
-
-    fn checkbox(&mut self, title: &str, hint: &str, on: bool, action: Sel) -> Retained<NSButton> {
-        // SAFETY: the target implements the action and is never released.
-        let button = unsafe {
-            NSButton::checkboxWithTitle_target_action(
-                &NSString::from_str(title),
-                Some(self.target),
-                Some(action),
-                self.mtm,
-            )
-        };
-        set_on(&button, on);
-        let width = SIZE.width - COLUMN - 16.0;
-        self.place(&button, COLUMN, width, 20.0);
-        self.y -= 20.0;
-        if !hint.is_empty() {
-            let hint = NSTextField::labelWithString(&NSString::from_str(hint), self.mtm);
-            hint.setFont(Some(&NSFont::systemFontOfSize(11.0)));
-            hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
-            self.place(&hint, COLUMN + 18.0, width - 18.0, 16.0);
-            self.y -= 16.0;
-        }
-        self.y -= 12.0;
-        button
+        let about = self.sheet.name(&self.card, self.y, name, about);
+        add_right(&self.card, control, self.y + height / 2.0);
+        self.y += height;
+        about
     }
 }
 
@@ -309,95 +265,114 @@ impl Controller {
         // SAFETY: the designated initializer of NSObject.
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         let settings = Settings::load();
-        // SAFETY: the designated initializer, called once on a new object. We own the window
-        // through `Retained`, so AppKit must not release it as well.
-        let window = unsafe {
-            let window = NSWindow::initWithContentRect_styleMask_backing_defer(
-                NSWindow::alloc(mtm),
-                CGRect::new(CGPoint::ZERO, SIZE),
-                NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
-                NSBackingStoreType::Buffered,
-                false,
-            );
-            window.setReleasedWhenClosed(false);
-            window
-        };
-        window.setTitle(ns_string!("Jhotpot Settings"));
-        let content = NSView::initWithFrame(NSView::alloc(mtm), CGRect::new(CGPoint::ZERO, SIZE));
-        window.setContentView(Some(&content));
+        let mut sheet = Sheet::new(mtm, "Settings", "");
 
-        let mut layout = Layout {
-            mtm,
-            target: &this,
-            content,
-            y: SIZE.height - 22.0,
-        };
-        let after = layout.popup(
-            "After a capture:",
+        let after = this.popup(
             &After::ALL.map(|c| c.1),
             position(&After::ALL, settings.after),
         );
-        let format = layout.popup("Save as:", &["PNG", "PDF"], settings.save_pdf as isize);
-
-        layout.label("Save to:");
-        let folder = NSTextField::labelWithString(ns_string!(""), mtm);
-        folder.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
-        layout.place_text(&folder, COLUMN + 2.0, 214.0);
-        // SAFETY: the target implements the action and is never released.
-        let choose = unsafe {
-            NSButton::buttonWithTitle_target_action(
-                ns_string!("Choose…"),
-                Some(&this),
-                Some(sel!(chooseFolder:)),
-                mtm,
-            )
+        let format = this.popup(&["PNG", "PDF"], settings.save_pdf as isize);
+        let choose = button(mtm, "Choose…", &this, sel!(chooseFolder:));
+        let paper = this.popup(&PAPERS.map(|c| c.1), position(&PAPERS, settings.paper));
+        let card = sheet.card(2.0 * TALL + 2.0 * SHORT);
+        let mut rows = Rows {
+            sheet: &sheet,
+            card,
+            y: 0.0,
         };
-        layout.place(&choose, COLUMN + 224.0, 94.0, 25.0);
-        layout.y -= 34.0;
-
-        let paper = layout.popup(
-            "PDF pages:",
-            &PAPERS.map(|c| c.1),
-            position(&PAPERS, settings.paper),
+        rows.add(
+            "After a capture",
+            "Copying or saving skips the preview.",
+            &after,
         );
-        layout.y -= 10.0;
+        // The path is filled in below.
+        let folder = rows.add("Save to", "…", &choose);
+        folder.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+        folder.setMaximumNumberOfLines(1);
+        rows.add("Save as", "", &format);
+        rows.add("PDF pages", "", &paper);
+
         let changed = sel!(settingChanged:);
-        let only_page = layout.checkbox(
+        let only_page = this.switch(settings.only_page, changed);
+        let slow_pages = this.switch(settings.slow_pages, changed);
+        let login = this.switch(false, sel!(loginChanged:));
+        let card = sheet.card(2.0 * TALL + SHORT);
+        let mut rows = Rows {
+            sheet: &sheet,
+            card,
+            y: 0.0,
+        };
+        rows.add(
             "Hide browser tabs and toolbar",
-            "For Capture Visible Part. Needs Accessibility access.",
-            settings.only_page,
-            changed,
+            "For Capture Visible Part. Needs Accessibility.",
+            &only_page,
         );
-        let slow_pages = layout.checkbox(
+        rows.add(
             "Wait longer for slow pages",
-            "For entire pages that load pictures while you scroll.",
-            settings.slow_pages,
-            changed,
+            "For entire pages that load while you scroll.",
+            &slow_pages,
         );
-        let login = layout.checkbox("Open at login", "", false, sel!(loginChanged:));
-        layout.y -= 4.0;
-        let note = NSTextField::labelWithString(
-            ns_string!("If part of a capture may be wrong, the preview always opens to tell you."),
-            mtm,
-        );
-        note.setFont(Some(&NSFont::systemFontOfSize(11.0)));
-        note.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        note.setAlignment(NSTextAlignment::Center);
-        layout.place(&note, 16.0, SIZE.width - 32.0, 16.0);
+        rows.add("Open at login", "", &login);
 
-        window.center();
+        sheet.space(10.0);
+        let note = sheet.paragraph(
+            "If part of a capture may be wrong, the preview always opens to tell you.",
+            12.0,
+            INNER - 130.0,
+        );
+        sheet.add(&note, 0.0);
+        sheet.space(34.0);
+        let window = sheet.into_window("Jhotpot Settings");
         let _ = this.ivars().set(Controls {
             window,
             after,
             format,
             folder,
+            choose,
             paper,
             only_page,
             slow_pages,
             login,
         });
         this.show_folder(&settings);
+        this.enable_what_counts();
         this
+    }
+
+    fn popup(&self, choices: &[&str], selected: isize) -> Retained<NSPopUpButton> {
+        let mtm = self.mtm();
+        let popup =
+            NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), CGRect::ZERO, false);
+        let titles: Vec<_> = choices.iter().map(|c| NSString::from_str(c)).collect();
+        popup.addItemsWithTitles(&NSArray::from_retained_slice(&titles));
+        popup.selectItemAtIndex(selected);
+        // SAFETY: this object implements the action and is never released.
+        unsafe {
+            popup.setTarget(Some(self));
+            popup.setAction(Some(sel!(settingChanged:)));
+        }
+        popup.sizeToFit();
+        popup
+    }
+
+    fn switch(&self, on: bool, action: Sel) -> Retained<NSSwitch> {
+        let switch = NSSwitch::new(self.mtm());
+        set_on(&switch, on);
+        // SAFETY: this object implements the actions and is never released.
+        unsafe {
+            switch.setTarget(Some(self));
+            switch.setAction(Some(action));
+        }
+        switch.sizeToFit();
+        switch
+    }
+
+    /// The folder and the format only matter when saving without a preview.
+    fn enable_what_counts(&self) {
+        let c = self.controls();
+        let saves = self.read().after == After::Save;
+        c.format.setEnabled(saves);
+        c.choose.setEnabled(saves);
     }
 
     fn controls(&self) -> &Controls {
