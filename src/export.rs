@@ -9,7 +9,7 @@ use objc2_core_foundation::{
     CFDictionary, CFMutableData, CFNumber, CFRetained, CFString, CFURL, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
-    CGContext, CGPDFContextBeginPage, CGPDFContextClose, CGPDFContextCreateWithURL,
+    CGContext, CGDataConsumer, CGPDFContextBeginPage, CGPDFContextClose, CGPDFContextCreate,
     CGPDFContextEndPage,
 };
 use objc2_foundation::{NSData, NSDate, NSDateFormatter, NSLocale, ns_string};
@@ -61,15 +61,23 @@ impl Format {
 }
 
 pub fn save(frame: &Arc<Frame>, scale: f64, format: Format, path: &Path) -> Result<(), String> {
-    let url = CFURL::from_file_path(path).ok_or("The file name is not valid.")?;
     match format {
         Format::Png => {
+            let url = CFURL::from_file_path(path).ok_or("The file name is not valid.")?;
             let kind = CFString::from_static_str("public.png");
             // SAFETY: a valid URL and type, and no options.
             let destination = unsafe { CGImageDestination::with_url(&url, &kind, 1, None) };
             write_png(frame, scale, destination)
         }
-        Format::Pdf(paper) => write_pdf(frame, scale, paper, &url),
+        Format::Pdf(paper) => {
+            // CoreGraphics does not report errors when it writes a file, so do that here.
+            let data = pdf_data(frame, scale, paper)?;
+            std::fs::write(path, data).map_err(|error| {
+                // Half a file is of no use.
+                let _ = std::fs::remove_file(path);
+                error.to_string()
+            })
+        }
     }
 }
 
@@ -156,12 +164,14 @@ fn write_png(
         .ok_or("The PNG could not be written.".into())
 }
 
-fn write_pdf(frame: &Arc<Frame>, scale: f64, paper: Paper, url: &CFURL) -> Result<(), String> {
+fn pdf_data(frame: &Arc<Frame>, scale: f64, paper: Paper) -> Result<Vec<u8>, String> {
+    let data = CFMutableData::new(None, 0).ok_or("There is not enough memory.")?;
+    let consumer = CGDataConsumer::with_cf_data(Some(&data));
     let page = paper.size(frame);
     let media_box = CGRect::new(CGPoint::ZERO, page);
     // SAFETY: the rectangle is valid for the call.
-    let context = unsafe { CGPDFContextCreateWithURL(Some(url), &media_box, None) }
-        .ok_or("The file could not be created.")?;
+    let context = unsafe { CGPDFContextCreate(consumer.as_deref(), &media_box, None) }
+        .ok_or("The PDF could not be created.")?;
     let points_per_pixel = page.width / frame.width as f64;
     let rows_per_page = match paper {
         Paper::Long => frame.height,
@@ -185,7 +195,7 @@ fn write_pdf(frame: &Arc<Frame>, scale: f64, paper: Paper, url: &CFURL) -> Resul
         CGPDFContextEndPage(Some(&context));
     }
     CGPDFContextClose(Some(&context));
-    result
+    result.map(|()| data.to_vec())
 }
 
 /// Splits the image into pages of at most `page` rows. Each cut goes through the lowest run of
@@ -291,7 +301,9 @@ mod tests {
         }
         assert!(png_data(&frame, 2.0).unwrap().starts_with(b"\x89PNG"));
         let missing = directory.join("missing/out.png");
-        assert!(save(&frame, 2.0, Format::Png, &missing).is_err());
+        for format in [Format::Png, Format::Pdf(Paper::A4)] {
+            assert!(save(&frame, 2.0, format, &missing).is_err());
+        }
 
         // Saving twice in the same second must not replace the first file.
         let first = save_to_folder(&frame, 2.0, Format::Png, &directory.join("new")).unwrap();

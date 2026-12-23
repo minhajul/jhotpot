@@ -45,7 +45,7 @@ use overlay::{Overlay, ProgressPanel, Selection};
 use permissions::{Permission, show_error};
 use settings::{After, Settings};
 use target::Window;
-use threads::{later, on_main, run_in_background};
+use threads::{Work, later, on_main, run_in_background};
 
 const MENU: [(&str, &str, &Shortcut); 3] = [
     (
@@ -108,10 +108,12 @@ define_class!(
 
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _: &NSApplication) -> NSApplicationTerminateReply {
-            if preview::may_quit(self.mtm()) {
-                NSApplicationTerminateReply::TerminateNow
-            } else {
+            if !preview::may_quit(self.mtm()) {
                 NSApplicationTerminateReply::TerminateCancel
+            } else if threads::quit_must_wait() {
+                NSApplicationTerminateReply::TerminateLater
+            } else {
+                NSApplicationTerminateReply::TerminateNow
             }
         }
     }
@@ -126,11 +128,13 @@ define_class!(
         #[unsafe(method(showSettings:))]
         fn show_settings(&self, _: Option<&AnyObject>) {
             settings::show(self.mtm());
+            forget_shown_windows();
         }
 
         #[unsafe(method(showWelcome:))]
         fn show_welcome(&self, _: Option<&AnyObject>) {
             welcome::show(self.mtm());
+            forget_shown_windows();
         }
 
         #[unsafe(method(stopCapture:))]
@@ -255,7 +259,11 @@ fn shortcut_pressed(id: u32) {
         if id == ESCAPE.id {
             return cancel(mtm);
         }
-        if app(|a| a.capture.is_some()) {
+        // Nothing else gets the mouse or the keyboard while a dialog is open.
+        let dialog = NSApplication::sharedApplication(mtm)
+            .modalWindow()
+            .is_some();
+        if dialog || app(|a| a.capture.is_some()) {
             return NSBeep();
         }
         if !Permission::ScreenRecording.ensure(mtm) {
@@ -400,6 +408,16 @@ fn begin() {
     app(|a| a.capture = Some(capture));
 }
 
+/// A window that the user opened again during a capture does not have to be brought back after it.
+/// It may have been closed by then.
+fn forget_shown_windows() {
+    app(|a| {
+        if let Some(capture) = &mut a.capture {
+            capture.hidden.retain(|window| !window.isVisible());
+        }
+    });
+}
+
 /// Ends any capture: cleans up, then shows the picture or what went wrong.
 fn finish(mtm: MainThreadMarker, result: Result<Option<Shot>, CaptureError>) {
     let capture = app(|a| a.capture.take());
@@ -408,6 +426,7 @@ fn finish(mtm: MainThreadMarker, result: Result<Option<Shot>, CaptureError>) {
         window.orderFrontRegardless();
     }
     drop(capture);
+    welcome::keep_watching();
     match result {
         Ok(Some(shot)) => deliver(mtm, shot),
         Ok(None) => {}
@@ -423,6 +442,7 @@ fn deliver(mtm: MainThreadMarker, mut shot: Shot) {
     if settings.after == After::Preview || shot.note.is_some() {
         return preview::show(mtm, shot);
     }
+    let work = Work::start();
     run_in_background(move || {
         let (frame, scale) = (&shot.frame, shot.scale);
         let saved = match settings.after {
@@ -433,7 +453,9 @@ fn deliver(mtm: MainThreadMarker, mut shot: Shot) {
             _ => export::png_data(frame, scale).map(Some),
         };
         on_main(move |mtm| {
-            match saved.and_then(|data| data.map_or(Ok(()), export::copy_to_clipboard)) {
+            let result = saved.and_then(|data| data.map_or(Ok(()), export::copy_to_clipboard));
+            work.finish(mtm, result.is_ok());
+            match result {
                 Ok(()) => confirm_with_icon(mtm),
                 Err(message) => {
                     // The picture is not lost: it can still be saved from the preview.

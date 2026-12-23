@@ -84,7 +84,15 @@ pub fn show(mtm: MainThreadMarker) {
     if let Some(window) = controller.ivars().window.get() {
         window.makeKeyAndOrderFront(None);
     }
-    if !controller.ivars().watching.replace(true) {
+    keep_watching();
+}
+
+/// Keeps the window up to date while it is open. Call it after bringing the window back.
+pub fn keep_watching() {
+    if let Some(controller) = WINDOW.with(|w| w.get().cloned())
+        && window().is_some_and(|w| w.isVisible())
+        && !controller.ivars().watching.replace(true)
+    {
         watch();
     }
 }
@@ -128,7 +136,12 @@ fn reopen_app(mtm: MainThreadMarker) {
         .args(["-c", script, "sh", &std::process::id().to_string(), &path])
         .spawn();
     match started {
-        Ok(_) => NSApplication::sharedApplication(mtm).terminate(None),
+        Ok(mut waiting) => {
+            NSApplication::sharedApplication(mtm).terminate(None);
+            // Still here, so the user did not want to quit after all.
+            let _ = waiting.kill();
+            let _ = waiting.wait();
+        }
         Err(error) => show_error(
             mtm,
             "Please quit and open Jhotpot again",
@@ -160,8 +173,7 @@ impl Controller {
             (
                 Permission::Accessibility,
                 "Accessibility",
-                "To scroll the page for you when you capture an entire page. The other captures \
-                 work without it.",
+                "Only to scroll an entire page for you, and for the option to hide browser tabs.",
             ),
         ]
         .into_iter()

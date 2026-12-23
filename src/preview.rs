@@ -32,7 +32,7 @@ use crate::marks::{self, Mark, Style, TOOL_KEYS, Tool};
 use crate::permissions::{activate, confirm, show_error};
 use crate::settings::Settings;
 use crate::stitch::Frame;
-use crate::threads::{later, on_main, run_in_background};
+use crate::threads::{Work, later, on_main, run_in_background};
 use crate::viewer::{MAP_WIDTH, MapView, banner, scroll_view};
 
 const MIN_SIZE: CGSize = CGSize::new(780.0, 420.0);
@@ -236,6 +236,9 @@ define_class!(
             let ivars = self.ivars();
             let style = ivars.picture.style();
             ivars.styles.setHidden(style.is_none());
+            if ivars.picture.has_tool() && ivars.picture.has_selection() {
+                self.set_status("press V to move or change what you drew");
+            }
             if let Some(Style { color, width }) = style {
                 ivars.color.set(color);
                 ivars.width.set(width);
@@ -518,6 +521,7 @@ impl Preview {
             scale: ivars.scale,
             marks,
             version,
+            work: Work::start(),
         }
     }
 
@@ -611,6 +615,7 @@ struct Export {
     scale: f64,
     marks: Vec<Mark>,
     version: usize,
+    work: Work,
 }
 
 impl Export {
@@ -621,6 +626,7 @@ impl Export {
 
     fn finish(self, mtm: MainThreadMarker, result: Result<String, String>) {
         let preview = self.preview.get(mtm);
+        self.work.finish(mtm, result.is_ok());
         if result.is_ok() {
             preview.ivars().exported.set(self.version);
         }

@@ -393,6 +393,13 @@ impl Drawing {
     }
 
     pub fn end_change(&mut self, before: Before) {
+        // Made so small that it cannot be seen any more.
+        if let Some(index) = self.selected
+            && self.now.marks[index].is_accidental()
+        {
+            self.now.marks.remove(index);
+            self.selected = None;
+        }
         self.finish_change(before.0);
     }
 
@@ -582,6 +589,18 @@ mod tests {
         );
         drawing.redo();
         assert_eq!(drawing.marks()[0].origin(), at(20.0, 30.0));
+    }
+
+    #[test]
+    fn a_box_resized_to_nothing_is_gone() {
+        let mut drawing = Drawing::default();
+        drawing.add(mark(Tool::Hide, &[(10.0, 10.0), (50.0, 40.0)]));
+        let before = drawing.start_change();
+        drawing.mark_mut(0).move_handle(2, at(10.0, 10.0), false);
+        drawing.end_change(before);
+        assert!(drawing.marks().is_empty() && drawing.selected().is_none());
+        drawing.undo();
+        assert_eq!(drawing.marks().len(), 1);
     }
 
     #[test]

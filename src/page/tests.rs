@@ -73,6 +73,7 @@ struct FakeView {
     scrolls: usize,
     /// After so many scrolls, the window is gone.
     closes_after: usize,
+    fails_after: usize,
     stops_after: usize,
     pauses: Cell<usize>,
 }
@@ -94,6 +95,7 @@ impl FakeView {
             pictures: 0,
             scrolls: 0,
             closes_after: usize::MAX,
+            fails_after: usize::MAX,
             stops_after: usize::MAX,
             pauses: Cell::new(0),
         }
@@ -130,6 +132,9 @@ impl View for Stoppable<'_> {
     fn take(&mut self) -> Result<Frame, CaptureError> {
         let v = &mut *self.view;
         v.pictures += 1;
+        if v.scrolls >= v.fails_after {
+            return Err("no picture".into());
+        }
         v.top = if v.target > v.top {
             v.target.min(v.top.saturating_add(v.speed))
         } else {
@@ -272,6 +277,12 @@ fn stop_and_closing_keep_what_was_captured() {
     view.stops_after = 5;
     let (frame, note) = view.run();
     assert!(frame.height > VIEW && frame.height < 3000 && note.contains("before the end"));
+    assert_shows(&frame, &all, 0..frame.height);
+
+    let mut view = FakeView::new(all.clone());
+    view.fails_after = 5;
+    let (frame, note) = view.run();
+    assert!(frame.height > VIEW && frame.height < 3000 && note.contains("did not deliver"));
     assert_shows(&frame, &all, 0..frame.height);
 
     let mut view = FakeView::new(all.clone());

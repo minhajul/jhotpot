@@ -15,7 +15,7 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGContext, CGImage, CGRectContainsPoint, CGRectInset, CGRectIntersectsRect, CGRectUnion,
 };
-use objc2_foundation::{NSNotification, ns_string};
+use objc2_foundation::{NSNotification, NSUndoManager, ns_string};
 
 use crate::capture::to_image;
 use crate::look::{self, color};
@@ -159,12 +159,22 @@ define_class!(
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
+            let shortcut = NSEventModifierFlags::Command
+                | NSEventModifierFlags::Control
+                | NSEventModifierFlags::Option;
+            if event.modifierFlags().intersects(shortcut) {
+                // SAFETY: the method of the superclass, with the same argument.
+                return unsafe { msg_send![super(self), keyDown: event] };
+            }
             if self.key_for_selection(event) {
                 return;
             }
             // The preview handles these, as the delegate of the window. The rest scrolls.
             let key = event.charactersIgnoringModifiers();
-            let key = key.filter(|key| TOOL_KEYS.contains(&key.to_string().to_lowercase()));
+            // Dead keys have no character yet.
+            let key = key.filter(|key| {
+                !key.is_empty() && TOOL_KEYS.contains(&key.to_string().to_lowercase())
+            });
             // SAFETY: the action takes an object, and the key is a string.
             let handled = key.is_some_and(|key| unsafe {
                 self.tryToPerform_with(sel!(chooseToolWithKey:), Some(&key))
@@ -183,13 +193,16 @@ define_class!(
             }
             let ivars = self.ivars();
             let (p, slack) = (self.location(event), 6.0 * self.screen_point());
-            let tool = ivars.tool.get();
+            // Holding Cmd is a short cut to selecting and moving.
+            let command = event.modifierFlags().contains(NSEventModifierFlags::Command);
+            let tool = ivars.tool.get().filter(|_| !command);
 
-            // First what is selected: its handles, then the mark itself.
+            // First the handles of what is selected.
             let handle = ivars.drawing.borrow().selected_mark().and_then(|mark| {
                 let near = |h: &CGPoint| (h.x - p.x).hypot(h.y - p.y) <= 1.5 * slack;
                 mark.handles().iter().position(near)
             });
+            let handle = handle.filter(|_| tool.is_none());
             if handle.is_some() {
                 return self.start_change(handle, p);
             }
@@ -197,8 +210,10 @@ define_class!(
             let is_text = |i: usize| ivars.drawing.borrow().marks()[i].tool == Tool::Text;
             let takes = |i: usize| match tool {
                 None => true,
-                // With a tool in hand, only what is selected gets in the way of a new mark.
-                _ => ivars.drawing.borrow().selected() == Some(i),
+                Some(Tool::Text) => is_text(i) && ivars.drawing.borrow().selected() == Some(i),
+                // Any other tool always draws. Moving a black box away instead of adding another
+                // would uncover what it hides.
+                Some(_) => false,
             };
             if let Some(i) = hit.filter(|&i| {
                 is_text(i) && (event.clickCount() == 2 || tool == Some(Tool::Text) && !takes(i))
@@ -321,7 +336,11 @@ impl PictureView {
         let point = self.screen_point();
         let accent = NSColor::controlAccentColor();
         accent.set();
-        let handles = mark.handles();
+        let mut handles = mark.handles();
+        if self.has_tool() {
+            // They cannot be used now.
+            handles.clear();
+        }
         if handles.is_empty() {
             let outline = look::rounded(mark.bounds(), 3.0 * point);
             outline.setLineWidth(point);
@@ -357,8 +376,9 @@ impl PictureView {
 
     /// Redraws, and tells the preview that marks or selection are different now.
     fn changed(&self) {
-        // The visible part is small, and undo can change marks anywhere in it.
-        self.setNeedsDisplayInRect(self.visibleRect());
+        // All of it, also what is scrolled out of view: AppKit keeps what it has drawn there, and
+        // a black box must not seem to be there when it is not. Only visible parts are drawn now.
+        self.setNeedsDisplay(true);
         if let Some(window) = self.window() {
             window.invalidateCursorRectsForView(self);
         }
@@ -429,6 +449,10 @@ impl PictureView {
         self.changed();
     }
 
+    pub fn has_selection(&self) -> bool {
+        self.ivars().drawing.borrow().selected().is_some()
+    }
+
     pub fn has_tool(&self) -> bool {
         self.ivars().tool.get().is_some()
     }
@@ -438,7 +462,8 @@ impl PictureView {
     }
 
     pub fn can_redo(&self) -> bool {
-        self.ivars().drawing.borrow().can_redo()
+        let text = self.text_undo_manager();
+        text.is_some_and(|manager| manager.canRedo()) || self.ivars().drawing.borrow().can_redo()
     }
 
     /// The style of the text being typed or the selected mark, otherwise that of new marks.
@@ -477,15 +502,33 @@ impl PictureView {
         self.changed();
     }
 
-    /// Undoes the last change, or drops the text being typed.
+    /// Keeps the changes to the text being typed.
+    fn text_undo_manager(&self) -> Option<Retained<NSUndoManager>> {
+        let field = self.ivars().typing.borrow().as_ref()?.field.clone();
+        field.currentEditor()?.undoManager()
+    }
+
+    /// Undoes the last change. While typing, that is a change to the text; if there is none left,
+    /// the text itself goes, and redo brings it back.
     pub fn undo(&self) {
-        if !self.finish_typing(false) {
+        if let Some(manager) = self.text_undo_manager()
+            && manager.canUndo()
+        {
+            return manager.undo();
+        }
+        let before = self.ivars().drawing.borrow().version();
+        if !self.finish_typing(true) || self.ivars().drawing.borrow().version() != before {
             self.ivars().drawing.borrow_mut().undo();
             self.changed();
         }
     }
 
     pub fn redo(&self) {
+        if let Some(manager) = self.text_undo_manager()
+            && manager.canRedo()
+        {
+            return manager.redo();
+        }
         if !self.finish_typing(true) {
             self.ivars().drawing.borrow_mut().redo();
             self.changed();

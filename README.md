@@ -43,15 +43,24 @@ Each capture opens in a preview window, unless you choose otherwise in Settings:
 | Copy        | Cmd+C    | Puts the image on the clipboard                            |
 | Save as PNG | Cmd+S    | Saves at full resolution                                   |
 | Save as PDF |          | Splits into pages, cut between lines of text if possible   |
-| Close       | Esc      | Puts a drawing tool away first, if one is in use           |
+| Close       | Esc      | Deselects and puts the tool away first, if there is one    |
 
 Pinch to zoom. Next to an entire page is a map of all of it: click or drag there to go somewhere. A
 yellow strip tells you if part of a capture may be wrong.
 
 **Drawing:** arrow (A), rectangle (R), pen (P), text (T), and a black box to hide things (H), in six
-colours and three line widths. V puts the tools away. Undo with Cmd+Z and redo with Shift+Cmd+Z. Press Return
-to finish a text and Esc to drop it. The drawing becomes part of the picture when you copy or save. The
-black box replaces the pixels under it, so what it hides is not in the file.
+colours and three line widths. The drawing becomes part of the picture when you copy or save. The black
+box replaces the pixels under it, so what it hides is not in the file.
+
+Everything you draw can be changed afterwards. Press V, or hold Cmd for a moment, then:
+
+- Click a mark to select it and drag to move it. The arrow keys move it too, with Shift in larger steps.
+- Drag a round handle to change the end of an arrow or the corner of a box.
+- Choose another colour or width for the selected mark. This also works while you type.
+- Double-click a text to edit it. Return keeps the change and Esc drops it.
+- Press Delete to remove the mark.
+
+Hold Shift while drawing for straight arrows and squares. Undo with Cmd+Z, redo with Shift+Cmd+Z.
 
 **Entire pages:** Jhotpot scrolls the page for you, so leave the window alone until it is done. A
 small panel shows the page growing: the last two views in yellow and blue, and green where they were
@@ -117,7 +126,7 @@ The preview tells you when a capture ended early or when part of it may be off.
   warning.
 - Scrollbars that are visible during the capture are part of the picture.
 - Only vertical scrolling is captured.
-- Marks can be undone, but not moved or edited once they are drawn. Text is a single line.
+- Text is a single line.
 - The pointer is moved briefly for every scroll and put back afterwards.
 - Colours are converted to sRGB.
 
@@ -155,7 +164,8 @@ cargo fmt --check
 | `src/welcome.rs`     | Permissions and shortcuts window                       |
 | `src/sheet.rs`       | Shared layout of the welcome window and the settings   |
 | `src/look.rs`        | Colours, symbol and shared pieces of the interface     |
-| `src/drawing.rs`     | Drawing on a picture                                   |
+| `src/marks.rs`       | What can be drawn, undo, and painting it               |
+| `src/drawing.rs`     | Drawing on a picture with the pointer and keyboard     |
 | `src/settings.rs`    | Settings and their window                              |
 | `src/export.rs`      | PNG, PDF and the clipboard                             |
 | `src/threads.rs`     | Moves work between the main thread and workers         |

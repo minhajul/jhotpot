@@ -189,6 +189,9 @@ impl Pace {
     }
 }
 
+/// What was joined before is still good.
+const NO_PICTURE: &str = "Stopped early: macOS did not deliver the next picture.";
+
 const NORMAL: Pace = Pace::new(500, 0, 2000);
 const SLOW: Pace = Pace::new(1500, 700, 6000);
 
@@ -380,7 +383,11 @@ fn join_page(
             .max(20.0) as i32;
         let expected = (distance as f64 * scale) as usize;
         page.scroll(aim, -distance);
-        view = settled(page, Some(&view), scrollbar, pace, stop)?;
+        let Ok(next) = settled(page, Some(&view), scrollbar, pace, stop) else {
+            problem = Some(NO_PICTURE);
+            break;
+        };
+        view = next;
         if stopped() {
             break;
         }
@@ -389,7 +396,11 @@ fn join_page(
             // One more try with a larger overlap, which also gives late content time to load.
             let back = distance * 2 / 5;
             page.scroll(aim, back);
-            view = settled(page, Some(&view), scrollbar, pace, stop)?;
+            let Ok(next) = settled(page, Some(&view), scrollbar, pace, stop) else {
+                problem = Some(NO_PICTURE);
+                break;
+            };
+            view = next;
             if stopped() {
                 break;
             }
