@@ -118,7 +118,7 @@ The drawing becomes part of the picture when you copy or save it.
 
 **When you copy text,** macOS reads it on your Mac. The very first time, that can take a minute or two.
 It knows about 30 languages, but not all: Bangla is one of those that are missing. What you have covered
-with a black box is not copied.
+with a black box is not copied. A simple table keeps its rows, so you can paste it into a spreadsheet.
 
 ## Settings
 

@@ -282,12 +282,9 @@ fn overlay_window(
     // SAFETY: the designated initializer of NSView.
     let view: Retained<OverlayView> = unsafe { msg_send![super(view), initWithFrame: bounds] };
 
-    let label = look::label(mtm, hint, 15.0, look::semibold(), &NSColor::whiteColor());
-    let size = label.frame().size;
-    let pill = CGSize::new(size.width + 36.0, size.height + 20.0);
-    let card = Card::new(mtm, pill, &look::color(look::INK, 0.92), pill.height / 2.0);
-    card.add(&label, 18.0, 10.0);
-    card.setFrameOrigin(CGPoint::new((frame.size.width - pill.width) / 2.0, 72.0));
+    let card = look::pill(mtm, hint, 15.0);
+    let x = (frame.size.width - card.frame().size.width) / 2.0;
+    card.setFrameOrigin(CGPoint::new(x, 72.0));
     view.addSubview(&card);
     window.setContentView(Some(&view));
     window.makeFirstResponder(Some(&view));

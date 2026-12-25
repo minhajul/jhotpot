@@ -138,6 +138,16 @@ pub fn label(
     label
 }
 
+/// A short text on a dark pill, as a view.
+pub fn pill(mtm: MainThreadMarker, text: &str, size: f64) -> Retained<Card> {
+    let label = label(mtm, text, size, semibold(), &NSColor::whiteColor());
+    let inside = label.frame().size;
+    let size = CGSize::new(inside.width + 36.0, inside.height + 20.0);
+    let card = Card::new(mtm, size, &color(INK, 0.94), size.height / 2.0);
+    card.add(&label, 18.0, 10.0);
+    card
+}
+
 /// Draws a short text in a dark pill, centred at `center`.
 pub fn draw_pill(text: &str, center: CGPoint) {
     let text = NSString::from_str(text);

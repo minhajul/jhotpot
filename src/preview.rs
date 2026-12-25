@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use block2::RcBlock;
@@ -161,9 +162,10 @@ struct PreviewIvars {
     shown: Cell<((usize, usize), &'static str)>,
     color: Cell<Color>,
     width: Cell<f64>,
-    /// An export is running or its dialog is open.
+    /// An export or reading text is going on, or a dialog for it is open.
     busy: Cell<bool>,
-    closed: Cell<bool>,
+    /// The window. Shared with the thread that reads text, which can end then.
+    closed: Arc<AtomicBool>,
     /// A search for files is running.
     finding: Cell<bool>,
     /// Files have changed since it started.
@@ -211,7 +213,7 @@ define_class!(
 
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _: &NSNotification) {
-            self.ivars().closed.set(true);
+            self.ivars().closed.store(true, Ordering::Relaxed);
             let closed = OPEN.with_borrow_mut(Option::take);
             // Released later, because this object must survive the call it is in.
             let closed = MainThreadBound::new(closed, self.mtm());
@@ -533,7 +535,7 @@ impl Preview {
             color: Cell::new(color),
             width: Cell::new(width),
             busy: Cell::new(false),
-            closed: Cell::new(false),
+            closed: Arc::default(),
             finding: Cell::new(false),
             outdated: Cell::new(false),
             loading: Cell::new(false),
@@ -712,7 +714,7 @@ impl Preview {
                 let this = this.get(mtm);
                 let ivars = this.ivars();
                 ivars.finding.set(false);
-                if ivars.closed.get() {
+                if ivars.closed.load(Ordering::Relaxed) {
                     return;
                 }
                 if ivars.outdated.replace(false) {
@@ -750,7 +752,7 @@ impl Preview {
     /// Loads the pictures for the cards in view, one after the other from the top down.
     fn load_pictures(&self) {
         let ivars = self.ivars();
-        if ivars.closed.get() || ivars.loading.get() {
+        if ivars.closed.load(Ordering::Relaxed) || ivars.loading.get() {
             return;
         }
         let near = ivars.stack.near_view();
@@ -881,7 +883,7 @@ impl Preview {
                     .reading
                     .borrow_mut()
                     .retain(|other| *other != id);
-                if !this.ivars().closed.get() {
+                if !this.ivars().closed.load(Ordering::Relaxed) {
                     this.was_read(id, file.modified, shot);
                     this.read_next();
                     if file.remote {
@@ -1074,7 +1076,7 @@ impl Preview {
                 path
             }
         };
-        if ivars.closed.get() || ivars.stack.selected() != Some(document.id) {
+        if ivars.closed.load(Ordering::Relaxed) || ivars.stack.selected() != Some(document.id) {
             return;
         }
         if NSEvent::pressedMouseButtons() & 1 == 1 {
@@ -1340,30 +1342,32 @@ impl Preview {
             return false;
         };
         self.ivars().busy.set(true);
-        self.show_toast("Reading the text…");
+        let toast = self.show_toast("Reading the text…");
+        let waiting = MainThreadBound::new((self.retain(), toast), self.mtm());
+        later(Duration::from_secs(4), move |mtm| {
+            let (this, toast) = waiting.get(mtm);
+            // Still in view, so it is still being read.
+            if toast.window().is_some() && !this.ivars().closed.load(Ordering::Relaxed) {
+                this.show_toast(
+                    "Reading… The first time, macOS needs a minute or two to get ready.",
+                );
+            }
+        });
         let mut snapshot = document.snapshot();
         if area.is_some() {
             snapshot.drawing.crop = area;
         }
-        let state = Arc::new(MainThreadBound::new((self.retain(), document), self.mtm()));
-        let waiting = Arc::downgrade(&state);
-        later(Duration::from_secs(4), move |mtm| {
-            let Some(state) = waiting.upgrade() else {
-                return;
-            };
-            let (this, _) = state.get(mtm);
-            if this.ivars().busy.get() {
-                this.show_toast(
-                    "Reading the text… The first time, macOS needs a minute or two to get ready.",
-                );
-            }
-        });
+        let closed = self.ivars().closed.clone();
+        let state = MainThreadBound::new((self.retain(), document), self.mtm());
         run_in_background(move || {
-            let text = snapshot.picture().and_then(|picture| text::read(&picture));
+            let picture = snapshot.picture();
+            let text = picture.and_then(|picture| text::read(&picture, snapshot.scale, &closed));
             on_main(move |mtm| {
                 let (this, document) = state.get(mtm);
                 document.picture.clear_area();
                 this.ivars().busy.set(false);
+                // It may say that something else had to wait for this.
+                this.set_status(this.ivars().shown.get().1);
                 this.text_ready(text);
             });
         });
@@ -1371,27 +1375,28 @@ impl Preview {
     }
 
     fn text_ready(&self, text: Result<String, String>) {
-        if self.ivars().closed.get() {
+        if self.ivars().closed.load(Ordering::Relaxed) {
             // Nobody waits for it any more, and the clipboard may have something else by now.
             return;
         }
-        let copied = text.and_then(|text| {
-            if !text.is_empty() {
-                export::copy_text(&text)?;
+        let message = text.and_then(|text| {
+            if text.trim().is_empty() {
+                return Ok("No text found".to_string());
             }
-            Ok(text)
+            export::copy_text(&text)?;
+            Ok(match text.lines().filter(|line| !line.is_empty()).count() {
+                1 if text.chars().count() <= 40 => format!("Copied “{text}”"),
+                1 => "Copied 1 line".to_string(),
+                count => format!("Copied {} lines", look::thousands(count)),
+            })
         });
-        match copied {
-            Ok(text) => {
-                self.show_toast(
-                    &match text.lines().filter(|line| !line.is_empty()).count() {
-                        0 => "No text found".to_string(),
-                        1 if text.chars().count() <= 40 => format!("Copied “{text}”"),
-                        1 => "Copied 1 line".to_string(),
-                        count => format!("Copied {} lines", look::thousands(count)),
-                    },
-                );
-                self.hide_toast_later();
+        match message {
+            Ok(message) => {
+                let toast = MainThreadBound::new(self.show_toast(&message), self.mtm());
+                // Does nothing if there is another one in its place by then.
+                later(Duration::from_secs(2), move |mtm| {
+                    toast.get(mtm).removeFromSuperview();
+                });
             }
             Err(message) => {
                 self.hide_toast();
@@ -1401,24 +1406,27 @@ impl Preview {
     }
 
     /// Shows a message at the bottom of the picture, in place of the last one.
-    fn show_toast(&self, text: &str) {
-        let (mtm, place) = (self.mtm(), &self.ivars().place);
-        let label = look::label(mtm, text, 13.0, look::semibold(), &NSColor::whiteColor());
-        let (space, inside) = (place.bounds().size, label.frame().size);
-        let size = CGSize::new(inside.width + 32.0, inside.height + 18.0);
-        let toast = Card::new(mtm, size, &look::color(look::INK, 0.94), size.height / 2.0);
-        toast.add(&label, 16.0, 9.0);
-        // Above the colours.
-        let x = place.frame().origin.x + (space.width - size.width) / 2.0;
-        toast.setFrameOrigin(CGPoint::new(x, 76.0));
+    fn show_toast(&self, text: &str) -> Retained<Card> {
+        let PreviewIvars {
+            place,
+            styles,
+            window,
+            ..
+        } = self.ivars();
+        let toast = look::pill(self.mtm(), text, 13.0);
+        let x =
+            place.frame().origin.x + (place.bounds().size.width - toast.frame().size.width) / 2.0;
+        // The colours may be there as well.
+        toast.setFrameOrigin(CGPoint::new(x, styles.frame().max().y + 12.0));
         toast.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewMaxXMargin,
         );
         self.hide_toast();
-        if let Some(content) = self.ivars().window.contentView() {
+        if let Some(content) = window.contentView() {
             content.addSubview(&toast);
         }
-        self.ivars().toast.replace(Some(toast));
+        self.ivars().toast.replace(Some(toast.clone()));
+        toast
     }
 
     fn hide_toast(&self) {
@@ -1427,29 +1435,7 @@ impl Preview {
         }
     }
 
-    /// Hides the message in a moment, unless there is another one by then.
-    fn hide_toast_later(&self) {
-        let toast = self.ivars().toast.borrow().clone();
-        let state = MainThreadBound::new((self.retain(), toast), self.mtm());
-        later(Duration::from_secs(2), move |mtm| {
-            let (this, toast) = state.get(mtm);
-            let now = this
-                .ivars()
-                .toast
-                .borrow()
-                .as_deref()
-                .map(std::ptr::from_ref);
-            let same = now == toast.as_deref().map(std::ptr::from_ref);
-            if same {
-                this.hide_toast();
-            }
-        });
-    }
-
     fn save(&self, format: Format) {
-        if self.ivars().busy.get() {
-            return;
-        }
         // Decided now: a new capture can be on top when the dialog is done.
         let Some(document) = self.ready() else { return };
         self.ivars().busy.set(true);

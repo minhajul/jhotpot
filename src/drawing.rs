@@ -22,7 +22,7 @@ use crate::capture::{PixelRect, to_image};
 use crate::crop::{self, Grab};
 use crate::hotkeys::DELETE_KEYS;
 use crate::look::{self, color};
-use crate::marks::{Before, Drawing, Mark, Style, Tool, Version, between, constrain};
+use crate::marks::{Before, Drawing, Mark, Style, Tool, Version, between, constrain, is_tiny};
 use crate::stitch::Frame;
 
 /// Draws a whole picture into a view with its origin at the top left.
@@ -344,7 +344,8 @@ define_class!(
                 Some(Drag::Read(start)) => {
                     let area = between(*start, p);
                     let old = ivars.area.replace(Some(area));
-                    vec![CGRectInset(CGRectUnion(old.unwrap_or(area), area), -2.0, -2.0)]
+                    let old = old.unwrap_or(CGRect::new(*start, CGSize::ZERO));
+                    crop::moved(old, area, 2.0)
                 }
                 Some(Drag::New(mark)) => {
                     let before = mark.bounds();
@@ -378,15 +379,13 @@ define_class!(
             let drag = self.ivars().drag.take();
             match drag {
                 Some(Drag::Crop { now, .. }) => {
-                    // Too small to have been meant.
-                    if now.size.width >= 3.0 && now.size.height >= 3.0 {
+                    if !is_tiny(now.size) {
                         self.set_crop(now);
                     }
                     self.changed();
                 }
                 Some(Drag::Read(_)) => {
-                    let size = self.ivars().area.get().map_or(CGSize::ZERO, |area| area.size);
-                    if size.width < 3.0 || size.height < 3.0 {
+                    if self.ivars().area.get().is_none_or(|area| is_tiny(area.size)) {
                         return self.clear_area();
                     }
                     // SAFETY: the action takes an optional object.
