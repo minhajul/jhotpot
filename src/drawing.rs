@@ -74,6 +74,23 @@ pub struct PictureIvars {
     typing: RefCell<Option<Typing>>,
 }
 
+/// Handles the keys of the tools, and Esc. The preview does that, as the delegate of the window.
+/// Returns whether it was one of them.
+pub fn choose_tool(view: &NSView, event: &NSEvent) -> bool {
+    let shortcut = NSEventModifierFlags::Command
+        | NSEventModifierFlags::Control
+        | NSEventModifierFlags::Option;
+    let key = event.charactersIgnoringModifiers();
+    // Dead keys have no character yet.
+    let key =
+        key.filter(|key| !key.is_empty() && TOOL_KEYS.contains(&key.to_string().to_lowercase()));
+    // SAFETY: the action takes an object, and the key is a string.
+    !event.modifierFlags().intersects(shortcut)
+        && key.is_some_and(|key| unsafe {
+            view.tryToPerform_with(sel!(chooseToolWithKey:), Some(&key))
+        })
+}
+
 define_class!(
     // SAFETY: NSView allows subclassing, and there is no Drop.
     #[unsafe(super(NSView))]
@@ -169,17 +186,8 @@ define_class!(
             if self.key_for_selection(event) {
                 return;
             }
-            // The preview handles these, as the delegate of the window. The rest scrolls.
-            let key = event.charactersIgnoringModifiers();
-            // Dead keys have no character yet.
-            let key = key.filter(|key| {
-                !key.is_empty() && TOOL_KEYS.contains(&key.to_string().to_lowercase())
-            });
-            // SAFETY: the action takes an object, and the key is a string.
-            let handled = key.is_some_and(|key| unsafe {
-                self.tryToPerform_with(sel!(chooseToolWithKey:), Some(&key))
-            });
-            if !handled {
+            // The rest scrolls.
+            if !choose_tool(self, event) {
                 // SAFETY: the method of the superclass, with the same argument.
                 unsafe { msg_send![super(self), keyDown: event] }
             }
@@ -420,11 +428,7 @@ impl PictureView {
         let shift = event.modifierFlags().contains(NSEventModifierFlags::Shift);
         let step = if shift { 10.0 } else { 1.0 };
         let (dx, dy) = match event.keyCode() {
-            51 | 117 => {
-                ivars.drawing.borrow_mut().remove(index);
-                self.changed();
-                return true;
-            }
+            51 | 117 => return self.remove_selection(),
             123 => (-step, 0.0),
             124 => (step, 0.0),
             125 => (0.0, step),
@@ -436,6 +440,16 @@ impl PictureView {
         drop(drawing);
         self.changed();
         true
+    }
+
+    /// Removes the selected mark. Returns whether there was one.
+    pub fn remove_selection(&self) -> bool {
+        let selected = self.ivars().drawing.borrow().selected();
+        if let Some(index) = selected {
+            self.ivars().drawing.borrow_mut().remove(index);
+            self.changed();
+        }
+        selected.is_some()
     }
 
     /// `None` puts the tools away.

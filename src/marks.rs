@@ -46,7 +46,7 @@ impl Style {
 }
 
 /// One thing the user drew, in points from the top left of the picture.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Mark {
     pub tool: Tool,
     pub style: Style,

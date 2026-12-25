@@ -65,7 +65,7 @@ pub fn windows() -> Vec<Window> {
         .collect()
 }
 
-fn number(info: &CFDictionary<CFString, CFType>, key: &CFString) -> Option<f64> {
+pub fn number(info: &CFDictionary<CFString, CFType>, key: &CFString) -> Option<f64> {
     info.get(key)?.downcast::<CFNumber>().ok()?.as_f64()
 }
 

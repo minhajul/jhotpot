@@ -6,16 +6,21 @@ use std::sync::Arc;
 
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG};
 use objc2_core_foundation::{
-    CFDictionary, CFMutableData, CFNumber, CFRetained, CFString, CFURL, CGPoint, CGRect, CGSize,
+    CFDictionary, CFMutableData, CFNumber, CFRetained, CFString, CFType, CFURL, CGPoint, CGRect,
+    CGSize,
 };
 use objc2_core_graphics::{
     CGContext, CGDataConsumer, CGPDFContextBeginPage, CGPDFContextClose, CGPDFContextCreate,
     CGPDFContextEndPage,
 };
 use objc2_foundation::{NSData, NSDate, NSDateFormatter, NSLocale, ns_string};
-use objc2_image_io::{CGImageDestination, kCGImagePropertyDPIHeight, kCGImagePropertyDPIWidth};
+use objc2_image_io::{
+    CGImageDestination, kCGImagePropertyDPIHeight, kCGImagePropertyDPIWidth,
+    kCGImagePropertyPNGDictionary, kCGImagePropertyPNGSoftware,
+};
 
 use crate::capture::to_image;
+use crate::library::CREATOR;
 use crate::page::SCROLLBAR;
 use crate::stitch::Frame;
 
@@ -91,6 +96,7 @@ pub fn save_to_folder(
     std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     let path = free_path(folder, &default_name(), format.extension());
     save(frame, scale, format, &path)?;
+    crate::library::remember_folder(&path);
     Ok(file_name(&path))
 }
 
@@ -150,12 +156,19 @@ fn write_png(
     let image = to_image(frame, 0, frame.height).ok_or("There is not enough memory.")?;
     // The resolution makes a Retina capture open at its real size.
     let dpi = CFNumber::new_f64(72.0 * scale);
-    // SAFETY: the keys are constant strings and take numbers. The image is valid.
+    let creator = CFString::from_static_str(CREATOR);
+    // SAFETY: the keys are constant strings, and the values have the documented types. The image is
+    // valid.
     let written = unsafe {
-        let properties = CFDictionary::from_slices(
-            &[kCGImagePropertyDPIWidth, kCGImagePropertyDPIHeight],
-            &[&*dpi, &*dpi],
-        );
+        // Tells `library` that it is one of ours.
+        let png = CFDictionary::from_slices(&[kCGImagePropertyPNGSoftware], &[&*creator]);
+        let keys = [
+            kCGImagePropertyDPIWidth,
+            kCGImagePropertyDPIHeight,
+            kCGImagePropertyPNGDictionary,
+        ];
+        let values: [&CFType; 3] = [&dpi, &dpi, png.as_opaque()];
+        let properties = CFDictionary::from_slices(&keys, &values);
         destination.add_image(&image, Some(properties.as_opaque()));
         destination.finalize()
     };
