@@ -14,14 +14,14 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    CGRectContainsPoint, CGRectInset, CGRectIntersection, CGRectOffset, CGRectStandardize,
-    CGRectUnion,
+    CGRectContainsPoint, CGRectInset, CGRectIntersection, CGRectOffset, CGRectUnion,
 };
 use objc2_foundation::{NSNumber, NSString, ns_string};
 
 use crate::drawing::draw_frame;
 use crate::hotkeys::ESCAPE_KEY;
 use crate::look::{self, Card, paint_sheet};
+use crate::marks::between;
 use crate::page::{Joined, Progress};
 use crate::threads::on_main;
 
@@ -184,8 +184,7 @@ impl OverlayView {
             return;
         };
         let end = self.location(event);
-        let size = CGSize::new(end.x - start.x, end.y - start.y);
-        let rect = CGRectStandardize(CGRect::new(start, size));
+        let rect = between(start, end);
         let old = self.ivars().rect.replace(rect);
         // Only what changed, with the frame and the size: a full screen is a lot of pixels.
         self.setNeedsDisplayInRect(CGRectInset(CGRectUnion(old, rect), -130.0, -40.0));

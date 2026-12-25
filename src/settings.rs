@@ -90,9 +90,7 @@ impl Settings {
         defaults.setInteger_forKey(position(&PAPERS, self.paper), ns_string!("paper"));
         defaults.setBool_forKey(self.only_page, ns_string!("onlyPage"));
         defaults.setBool_forKey(self.slow_pages, ns_string!("slowPages"));
-        let folder = NSString::from_str(&self.folder.to_string_lossy());
-        // SAFETY: a string is a valid type for the defaults.
-        unsafe { defaults.setObject_forKey(Some(&folder), ns_string!("folder")) };
+        store_text(ns_string!("folder"), &self.folder.to_string_lossy());
     }
 
     /// The file format for saving without a preview.
@@ -103,6 +101,13 @@ impl Settings {
             Format::Png
         }
     }
+}
+
+/// Keeps a text in the user defaults.
+pub fn store_text(key: &NSString, text: &str) {
+    let text = NSString::from_str(text);
+    // SAFETY: a string is a valid type for the defaults.
+    unsafe { NSUserDefaults::standardUserDefaults().setObject_forKey(Some(&text), key) };
 }
 
 /// Unlike the desktop and documents, macOS does not guard this folder with another question.

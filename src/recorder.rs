@@ -86,6 +86,21 @@ define_class!(
     }
 );
 
+/// What the key types on its own.
+fn typed(event: &NSEvent) -> String {
+    let text = |key: Option<Retained<NSString>>| key.map_or(String::new(), |k| k.to_string());
+    let key = text(event.charactersIgnoringModifiers());
+    // That still has Shift in it, such as `!` for 1. Only for keys that type nothing, such as F1,
+    // it is the one to use.
+    let special = key.starts_with(|c| ('\u{f700}'..'\u{f900}').contains(&c));
+    let plain = text(event.charactersByApplyingModifiers(NSEventModifierFlags::empty()));
+    if special || plain.is_empty() {
+        key
+    } else {
+        plain
+    }
+}
+
 impl Recorder {
     pub fn new(
         mtm: MainThreadMarker,
@@ -159,30 +174,18 @@ impl Recorder {
     fn take(&self, event: &NSEvent) {
         let action = self.ivars().action;
         let modifiers = hotkeys::modifiers(event.modifierFlags());
-        let new = match (modifiers, event.keyCode()) {
-            (0, 53) => return self.done(),
-            (0, 51 | 117) => None,
+        let new = match (modifiers, event.keyCode().into()) {
+            (0, hotkeys::ESCAPE_KEY) => return self.done(),
+            (0, code) if hotkeys::DELETE_KEYS.contains(&code) => None,
             (_, code) => {
-                let text =
-                    |key: Option<Retained<NSString>>| key.map_or(String::new(), |k| k.to_string());
-                let key = text(event.charactersIgnoringModifiers());
-                // That still has Shift in it, such as `!` for 1. Only for keys that type nothing,
-                // such as F1, it is the one to use.
-                let special = key.starts_with(|c| ('\u{f700}'..'\u{f900}').contains(&c));
-                let plain =
-                    text(event.charactersByApplyingModifiers(NSEventModifierFlags::empty()));
-                let key = if special || plain.is_empty() {
-                    key
-                } else {
-                    plain
-                };
-                Some(Shortcut::new(code as u32, modifiers, &key))
+                let new = Shortcut::new(code, modifiers, &typed(event));
+                if let Err(problem) = new.check(action) {
+                    NSBeep();
+                    return self.say(&problem);
+                }
+                Some(new)
             }
         };
-        if let Some(Err(problem)) = new.as_ref().map(|new| new.check(action)) {
-            NSBeep();
-            return self.say(&problem);
-        }
         Shortcut::store(new.as_ref(), action);
         self.done();
     }

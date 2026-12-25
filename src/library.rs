@@ -24,6 +24,7 @@ use objc2_image_io::{
 
 use crate::capture::{Shot, to_frame};
 use crate::page::THUMBNAIL_WIDTH;
+use crate::settings::store_text;
 use crate::stitch::Frame;
 use crate::target;
 use crate::thumbnail::small;
@@ -115,12 +116,7 @@ pub fn remember_folder(file: &Path) {
     let mut all = folders(vec![folder.to_path_buf()]);
     all.truncate(20);
     let list: Vec<_> = all.iter().map(|folder| folder.to_string_lossy()).collect();
-    let list = NSString::from_str(&list.join("\n"));
-    // SAFETY: a string is a valid type for the defaults.
-    unsafe {
-        NSUserDefaults::standardUserDefaults()
-            .setObject_forKey(Some(&list), &NSString::from_str(FOLDERS));
-    }
+    store_text(&NSString::from_str(FOLDERS), &list.join("\n"));
 }
 
 /// Whether Jhotpot made a file: it says so near its start, whatever it is called now. Older ones do

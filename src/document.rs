@@ -14,7 +14,7 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use crate::capture::Shot;
 use crate::drawing::PictureView;
 use crate::look;
-use crate::marks::{Mark, Style};
+use crate::marks::{Style, Version, flatten};
 use crate::stitch::Frame;
 use crate::viewer::{MAP_WIDTH, MapView, banner, needs_map, scroll_view};
 
@@ -34,10 +34,22 @@ pub struct Document {
     pub exported: Cell<Option<usize>>,
     /// Version of the drawing that is in a file. A copy on the clipboard is soon gone.
     pub saved: Cell<usize>,
-    /// Version of the drawing that its own file shows. Different after saving a copy.
-    pub in_file: Cell<usize>,
-    /// What is hidden in the file itself, so that nobody can see it there.
-    pub hidden: RefCell<Vec<Mark>>,
+    /// The drawing that its own file shows, on top of `frame`. Different after saving a copy.
+    pub in_file: RefCell<Version>,
+}
+
+/// A capture at one moment, to send to a worker thread.
+pub struct Snapshot {
+    pub scale: f64,
+    pub drawing: Version,
+    frame: Arc<Frame>,
+}
+
+impl Snapshot {
+    /// The picture with everything the user did to it. This is slow.
+    pub fn picture(&self) -> Result<Arc<Frame>, String> {
+        flatten(&self.frame, self.scale, &self.drawing)
+    }
 }
 
 impl Document {
@@ -105,26 +117,37 @@ impl Document {
             remark: remark.unwrap_or_default(),
             exported: Cell::new(modified.map(|_| 0)),
             saved: Cell::new(0),
-            in_file: Cell::new(0),
-            hidden: RefCell::default(),
+            in_file: RefCell::default(),
         })
     }
 
-    /// Ends typing, so don't call it while something is borrowed.
-    pub fn has_unsaved_changes(&self) -> bool {
-        self.picture
-            .has_unsaved_changes(self.exported.get().unwrap_or(0))
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            scale: self.scale,
+            drawing: self.picture.drawing(),
+            frame: self.frame.clone(),
+        }
     }
 
-    /// Whether its own file, if it has one, looks the way this does. Ends typing as well.
+    // These end typing, so don't call them while something is borrowed.
+
+    /// Whether its own file, if it has one, looks the way this does.
     pub fn is_as_in_file(&self) -> bool {
-        let in_file = self.in_file.get();
-        self.picture.is_unchanged() && in_file == 0 || self.picture.version() == in_file
+        self.picture.drawing().looks_like(&self.in_file.borrow())
     }
 
-    /// Whether the drawing would be gone without this. Ends typing as well.
+    /// Whether there is something new since it was copied or saved.
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.is_new_since(self.exported.get().unwrap_or(0))
+    }
+
+    /// Whether the drawing would be gone without this.
     pub fn is_needed(&self) -> bool {
-        self.picture.has_unsaved_changes(self.saved.get())
+        self.is_new_since(self.saved.get())
+    }
+
+    fn is_new_since(&self, version: usize) -> bool {
+        !self.is_as_in_file() && self.picture.drawing().id != version
     }
 }
 

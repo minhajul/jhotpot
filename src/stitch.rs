@@ -27,11 +27,14 @@ impl Frame {
 
     /// The part from column `x` and row `y` on. It has to be inside the frame.
     pub fn crop(&self, x: usize, y: usize, width: usize, height: usize) -> Self {
-        let rows = (y..y + height).flat_map(|y| &self.row(y)[x * 4..(x + width) * 4]);
+        let mut data = Vec::with_capacity(width * height * 4);
+        for y in y..y + height {
+            data.extend_from_slice(&self.row(y)[x * 4..(x + width) * 4]);
+        }
         Self {
             width,
             height,
-            data: rows.copied().collect(),
+            data,
         }
     }
 

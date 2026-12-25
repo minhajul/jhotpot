@@ -2,10 +2,9 @@
 //! moving it.
 
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_core_graphics::CGRectStandardize;
+use objc2_core_graphics::{CGRectInset, CGRectUnion};
 
-use crate::capture::PixelRect;
-use crate::marks::{Tool, constrain};
+use crate::marks::{Tool, between, constrain};
 
 /// What is being dragged.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,26 +57,28 @@ pub fn drag(area: CGRect, grab: Grab, to: CGPoint, square: bool) -> CGRect {
             }
         }
     }
-    let size = CGSize::new(end.x - from.x, end.y - from.y);
-    CGRectStandardize(CGRect::new(from, size))
+    between(from, end)
 }
 
-/// The nearest whole pixels in a picture of `width` by `height` pixels.
-pub fn to_pixels(area: CGRect, scale: f64, width: usize, height: usize) -> PixelRect {
-    let pixel = |v: f64, limit: usize| (v * scale).round().clamp(0.0, limit as f64) as usize;
-    let (x, y) = (pixel(area.min().x, width), pixel(area.min().y, height));
-    PixelRect {
-        x,
-        y,
-        width: pixel(area.max().x, width) - x,
-        height: pixel(area.max().y, height) - y,
-    }
-}
-
-pub fn to_points(area: PixelRect, scale: f64) -> CGRect {
-    let point = |x: usize, y: usize| (x as f64 / scale, y as f64 / scale);
-    let ((x, y), (width, height)) = (point(area.x, area.y), point(area.width, area.height));
-    CGRect::new(CGPoint::new(x, y), CGSize::new(width, height))
+/// What looks different after an area has changed: strips along the edges that moved, `margin` wider
+/// than that on each side.
+pub fn moved(old: CGRect, new: CGRect, margin: f64) -> Vec<CGRect> {
+    let all = CGRectInset(CGRectUnion(old, new), -margin, -margin);
+    let strip =
+        |a: f64, b: f64| (a != b).then(|| (a.min(b) - margin, (a - b).abs() + 2.0 * margin));
+    let sideways = [(old.min().x, new.min().x), (old.max().x, new.max().x)];
+    let sideways = sideways.into_iter().filter_map(|(a, b)| strip(a, b));
+    let sideways = sideways.map(|(x, width)| {
+        let size = CGSize::new(width, all.size.height);
+        CGRect::new(CGPoint::new(x, all.origin.y), size)
+    });
+    let up_down = [(old.min().y, new.min().y), (old.max().y, new.max().y)];
+    let up_down = up_down.into_iter().filter_map(|(a, b)| strip(a, b));
+    let up_down = up_down.map(|(y, height)| {
+        let size = CGSize::new(all.size.width, height);
+        CGRect::new(CGPoint::new(all.origin.x, y), size)
+    });
+    sideways.chain(up_down).collect()
 }
 
 #[cfg(test)]
@@ -122,15 +123,13 @@ mod tests {
     }
 
     #[test]
-    fn pixels_and_points_fit_together() {
-        let pixels = to_pixels(area(10.2, 5.4, 20.1, 500.0), 2.0, 300, 200);
-        let expected = PixelRect {
-            x: 20,
-            y: 11,
-            width: 41,
-            height: 189,
-        };
-        assert_eq!(pixels, expected);
-        assert_eq!(to_pixels(to_points(pixels, 2.0), 2.0, 300, 200), expected);
+    fn only_what_moved_is_drawn_again() {
+        let old = area(10.0, 10.0, 100.0, 1000.0);
+        assert!(moved(old, old, 5.0).is_empty());
+        let left = area(30.0, 10.0, 80.0, 1000.0);
+        assert_eq!(moved(old, left, 5.0), [area(5.0, 5.0, 30.0, 1010.0)]);
+        let corner = area(10.0, 10.0, 90.0, 990.0);
+        let expected = [area(95.0, 5.0, 20.0, 1010.0), area(5.0, 995.0, 110.0, 20.0)];
+        assert_eq!(moved(old, corner, 5.0), expected);
     }
 }

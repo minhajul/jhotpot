@@ -30,13 +30,13 @@ use objc2_foundation::{
 };
 use objc2_uniform_type_identifiers::UTType;
 
-use crate::capture::{PixelRect, Shot};
-use crate::document::{self, Document};
-use crate::drawing::{Mode, PictureView};
+use crate::capture::Shot;
+use crate::document::{self, Document, Snapshot};
+use crate::drawing::{Mode, PictureView, TOOLS};
 use crate::export::{self, Format};
 use crate::library::{self, Saved};
 use crate::look::{self, Card, Color, symbol};
-use crate::marks::{self, Mark, Style, TOOL_KEYS, Tool};
+use crate::marks::{Style, Tool, Version};
 use crate::permissions::{activate, confirm, show_error};
 use crate::settings::Settings;
 use crate::stack::{Entry, STACK_WIDTH, StackView, THUMBNAIL};
@@ -49,16 +49,6 @@ use crate::viewer::{MAP_WIDTH, needs_map};
 const AHEAD_LIMIT: usize = 100_000_000;
 const MIN_SIZE: CGSize = CGSize::new(900.0, 460.0);
 
-/// The first choice puts the tools away. In the order of `TOOL_KEYS`.
-const TOOLS: [(&str, &str, Mode); 7] = [
-    ("cursorarrow", "Select and move", Mode::Select),
-    ("arrow.up.right", "Arrow", Mode::Draw(Tool::Arrow)),
-    ("rectangle", "Rectangle", Mode::Draw(Tool::Rectangle)),
-    ("scribble", "Pen", Mode::Draw(Tool::Pen)),
-    ("textformat", "Text", Mode::Draw(Tool::Text)),
-    ("rectangle.fill", "Hide", Mode::Draw(Tool::Hide)),
-    ("crop", "Crop", Mode::Crop),
-];
 const COLORS: [(&str, Color); 6] = [
     ("Red", (0.90, 0.16, 0.14)),
     ("Yellow", (1.00, 0.78, 0.00)),
@@ -164,8 +154,8 @@ struct PreviewIvars {
     /// Holds colours and widths. Only visible while they make a difference.
     styles: Retained<Card>,
     copy_button: Retained<NSButton>,
-    /// Of the picture, as the subtitle shows it.
-    size: Cell<Option<(usize, usize)>>,
+    /// Size of the picture and the hint that the subtitle was last updated for.
+    shown: Cell<((usize, usize), &'static str)>,
     color: Cell<Color>,
     width: Cell<f64>,
     /// An export is running or its dialog is open.
@@ -179,8 +169,23 @@ struct PreviewIvars {
     loading: Cell<bool>,
     /// Items that are being read.
     reading: RefCell<Vec<usize>>,
-    /// The last capture that was written to be dragged, with the version of its drawing.
-    dragged: RefCell<Option<(Weak<Document>, usize, PathBuf)>>,
+    /// The last capture that was written to be dragged. `None` while a file itself is dragged.
+    dragged: RefCell<Option<Dragged>>,
+}
+
+/// A capture that has no file that looks like it, so one is written to be dragged.
+struct Dragged {
+    document: Weak<Document>,
+    /// Of its drawing.
+    version: usize,
+    /// `None` until it is written.
+    file: Option<PathBuf>,
+}
+
+impl Dragged {
+    fn is(&self, document: &Rc<Document>, version: usize) -> bool {
+        self.document.as_ptr() == Rc::as_ptr(document) && self.version == version
+    }
 }
 
 define_class!(
@@ -261,8 +266,8 @@ define_class!(
 
         #[unsafe(method(chooseToolWithKey:))]
         fn choose_tool_with_key(&self, key: &NSString) {
-            let index = TOOL_KEYS.find(&key.to_string().to_lowercase()).unwrap_or(0);
-            if index < TOOLS.len() {
+            let key = key.to_string().to_lowercase();
+            if let Some(index) = TOOLS.iter().position(|tool| key.starts_with(tool.0)) {
                 self.choose_tool(index);
             } else if self.picture().is_some_and(|p| p.deselect()) {
                 // Esc goes back step by step: selection, tool, window.
@@ -303,10 +308,10 @@ define_class!(
         #[unsafe(method(captureDropped:))]
         fn capture_dropped(&self, _: Option<&AnyObject>) {
             // Another app has it now, just like after copying.
-            if let Some((document, version, _)) = &*self.ivars().dragged.borrow()
-                && let Some(document) = document.upgrade()
+            if let Some(dragged) = &*self.ivars().dragged.borrow()
+                && let Some(document) = dragged.document.upgrade()
             {
-                document.exported.set(Some(*version));
+                document.exported.set(Some(dragged.version));
             }
         }
 
@@ -379,16 +384,20 @@ define_class!(
         fn drawing_changed(&self, _: Option<&AnyObject>) {
             let ivars = self.ivars();
             self.update_toolbar();
-            let picture = self.picture();
-            let style = picture.as_ref().and_then(|p| p.style());
+            let Some(picture) = self.picture() else { return };
+            let style = picture.style();
             ivars.styles.setHidden(style.is_none());
-            if picture.is_some_and(|p| p.has_tool() && p.has_selection()) {
-                self.set_status("press V to move or change what you drew");
-            } else if self.picture().is_some_and(|p| p.is_cropping()) {
-                self.set_status("drag the edges or a new area, then press Return");
-            } else if ivars.size.get() != self.picture().map(|p| p.size()) {
-                // A crop was undone, for example.
-                self.set_status("");
+            let hint = if picture.has_tool() && picture.has_selection() {
+                "press V to move or change what you drew"
+            } else if picture.is_cropping() {
+                "drag the edges or a new area, then press Return"
+            } else {
+                ""
+            };
+            // Only then, to not replace a message such as that it was saved.
+            let shown = (picture.size(), hint);
+            if ivars.shown.replace(shown) != shown {
+                self.set_status(hint);
             }
             if let Some(Style { color, width }) = style {
                 ivars.color.set(color);
@@ -457,15 +466,11 @@ impl Preview {
         window.setContentMinSize(MIN_SIZE);
 
         let (color, width) = (COLORS[0].1, WIDTHS[1].1);
-        let names = TOOLS.map(|(_, name, _)| name);
         let tools = choices(
             mtm,
             Row::Tool,
-            &TOOLS.map(|(image, name, _)| symbol(image, name)),
-            &std::array::from_fn::<_, { TOOLS.len() }, _>(|i| {
-                let key = TOOL_KEYS[i..i + 1].to_uppercase();
-                format!("{} ({key})", names[i])
-            }),
+            &TOOLS.map(|(_, image, name, _)| symbol(image, name)),
+            &TOOLS.map(|(key, _, name, _)| format!("{name} ({})", key.to_uppercase())),
         );
         let colors = choices(
             mtm,
@@ -504,7 +509,7 @@ impl Preview {
             widths: widths.clone(),
             styles: styles.clone(),
             copy_button: copy_button.clone(),
-            size: Cell::default(),
+            shown: Cell::default(),
             color: Cell::new(color),
             width: Cell::new(width),
             busy: Cell::new(false),
@@ -607,7 +612,7 @@ impl Preview {
             return None;
         }
         let id = self.ivars().stack.selected()?;
-        let document = self.with_item(id, |item| item.document.clone()).flatten();
+        let document = self.document_of(id);
         if document.is_none() {
             self.is_opening();
         }
@@ -623,6 +628,10 @@ impl Preview {
     fn with_item<T>(&self, id: usize, f: impl FnOnce(&mut Item) -> T) -> Option<T> {
         let mut items = self.ivars().items.borrow_mut();
         items.iter_mut().find(|item| item.id == id).map(f)
+    }
+
+    fn document_of(&self, id: usize) -> Option<Rc<Document>> {
+        self.with_item(id, |item| item.document.clone())?
     }
 
     fn file_of(&self, id: usize) -> Option<PathBuf> {
@@ -807,7 +816,7 @@ impl Preview {
                 up_to_date
                     && near.contains(&document.id)
                     && document.frame.data.len() <= AHEAD_LIMIT
-                    && document.picture.is_unchanged()
+                    && document.is_as_in_file()
             };
             if !keep && !document.is_needed() {
                 self.with_item(document.id, |item| item.document.take());
@@ -956,12 +965,12 @@ impl Preview {
         document.picture.deselect();
         document.picture.set_style(self.style());
         let mut tool = ivars.tools.selectedSegment().max(0) as usize;
-        if TOOLS[tool].2 == Mode::Crop && old.is_some_and(|old| old.id != document.id) {
+        if TOOLS[tool].3 == Mode::Crop {
             // Cropping is for one picture. Its frame would be a surprise on the next one.
             tool = 0;
             ivars.tools.setSelectedSegment(0);
         }
-        document.picture.set_mode(TOOLS[tool].2);
+        document.picture.set_mode(TOOLS[tool].3);
         self.set_status(document.remark);
         self.update_toolbar();
         // Keep the keyboard in the stack while the user goes through it.
@@ -980,7 +989,7 @@ impl Preview {
         let Some(id) = ivars.stack.selected() else {
             return;
         };
-        let document = self.with_item(id, |item| item.document.clone()).flatten();
+        let document = self.document_of(id);
         let file = self.file_of(id);
         let as_in_file = document.as_ref().is_none_or(|d| d.is_as_in_file());
         if let Some(file) = file.as_ref().filter(|_| as_in_file) {
@@ -988,43 +997,69 @@ impl Preview {
             return ivars.stack.drag_out(file, event);
         }
         let Some(document) = document else { return };
-        let (marks, crop, version) = document.picture.changes();
-        let known = ivars.dragged.borrow().clone();
-        if let Some((_, _, path)) = known.filter(|(d, v, path)| {
-            Weak::ptr_eq(d, &Rc::downgrade(&document)) && *v == version && path.is_file()
-        }) {
-            return ivars.stack.drag_out(&path, event);
+        let snapshot = document.snapshot();
+        let version = snapshot.drawing.id;
+        let known = {
+            let dragged = ivars.dragged.borrow();
+            let same = dragged.as_ref().filter(|d| d.is(&document, version));
+            same.map(|dragged| dragged.file.clone())
+        };
+        match known {
+            // The first try is still being written.
+            Some(None) => return,
+            Some(Some(path)) if path.is_file() => return ivars.stack.drag_out(&path, event),
+            _ => {}
         }
+        ivars.dragged.replace(Some(Dragged {
+            document: Rc::downgrade(&document),
+            version,
+            file: None,
+        }));
         // It takes a moment to write it, so the dragging starts a bit later.
+        self.set_status("getting ready to drag");
         let name = edited_name(file.as_deref());
-        let (frame, scale) = (document.frame.clone(), document.scale);
-        let state = (self.retain(), document, event.retain());
-        let state = MainThreadBound::new(state, self.mtm());
+        let state = MainThreadBound::new((self.retain(), document, event.retain()), self.mtm());
         run_in_background(move || {
-            let path = marks::flatten(&frame, scale, &marks, crop)
-                .and_then(|picture| export::save_for_drag(&picture, scale, &name));
+            let picture = snapshot.picture();
+            let path = picture.and_then(|p| export::save_for_drag(&p, snapshot.scale, &name));
             on_main(move |mtm| {
                 let (this, document, event) = state.get(mtm);
-                match path {
-                    Ok(path) => this.drag_ready(document, version, path, event),
-                    Err(message) => {
-                        show_error(mtm, "The capture could not be exported", &message);
-                    }
-                }
+                this.drag_ready(document, version, path, event);
             });
         });
     }
 
-    fn drag_ready(&self, document: &Rc<Document>, version: usize, file: PathBuf, event: &NSEvent) {
+    fn drag_ready(
+        &self,
+        document: &Rc<Document>,
+        version: usize,
+        path: Result<PathBuf, String>,
+        event: &NSEvent,
+    ) {
         let ivars = self.ivars();
-        ivars
+        // Unless something else was dragged in the meantime.
+        let current = ivars
             .dragged
-            .replace(Some((Rc::downgrade(document), version, file.clone())));
+            .borrow_mut()
+            .take_if(|d| d.is(document, version));
+        let path = match (path, current) {
+            (Err(message), _) => {
+                self.set_status("");
+                return show_error(self.mtm(), "The capture could not be exported", &message);
+            }
+            (Ok(_), None) => return,
+            (Ok(path), Some(mut dragged)) => {
+                dragged.file = Some(path.clone());
+                ivars.dragged.replace(Some(dragged));
+                path
+            }
+        };
         if ivars.closed.get() || ivars.stack.selected() != Some(document.id) {
             return;
         }
         if NSEvent::pressedMouseButtons() & 1 == 1 {
-            ivars.stack.drag_out(&file, event);
+            self.set_status("");
+            ivars.stack.drag_out(&path, event);
         } else {
             self.set_status("ready to drag now");
         }
@@ -1036,7 +1071,7 @@ impl Preview {
         let Some(id) = ivars.stack.selected() else {
             return;
         };
-        let document = self.with_item(id, |item| item.document.clone()).flatten();
+        let document = self.document_of(id);
         let drawn = document.is_some_and(|document| document.has_unsaved_changes());
         let only_here = self.with_item(id, |item| item.is_only_here()) == Some(true);
         let sure = if drawn {
@@ -1099,7 +1134,7 @@ impl Preview {
     fn choose_tool(&self, index: usize) {
         self.ivars().tools.setSelectedSegment(index as isize);
         if let Some(picture) = self.picture() {
-            picture.set_mode(TOOLS[index].2);
+            picture.set_mode(TOOLS[index].3);
             self.ivars().window.makeFirstResponder(Some(&picture));
         }
     }
@@ -1184,13 +1219,8 @@ impl Preview {
 
     /// What an export needs, ready to be sent to a worker thread.
     fn start_export(&self, document: Rc<Document>) -> Export {
-        let (marks, crop, version) = document.picture.changes();
         Export {
-            frame: document.frame.clone(),
-            scale: document.scale,
-            marks,
-            crop,
-            version,
+            snapshot: document.snapshot(),
             origin: MainThreadBound::new((self.retain(), document), self.mtm()),
             work: Work::start(),
         }
@@ -1202,7 +1232,6 @@ impl Preview {
         let Some(size) = ivars.current.borrow().as_ref().map(|d| d.size()) else {
             return;
         };
-        ivars.size.set(self.picture().map(|p| p.size()));
         let subtitle = match text {
             "" => size,
             _ => format!("{size} · {text}"),
@@ -1210,13 +1239,11 @@ impl Preview {
         ivars.window.setSubtitle(&NSString::from_str(&subtitle));
     }
 
-    /// A capture is in a PNG file now, with these marks on it.
-    fn was_saved(&self, document: &Document, path: &Path, version: usize, marks: &[Mark]) {
+    /// A capture is in a PNG file now, with this drawing on it.
+    fn was_saved(&self, document: &Document, path: &Path, drawing: &Version) {
         library::remember_folder(path);
-        document.saved.set(version);
+        document.saved.set(drawing.id);
         let file = Saved::new(path);
-        let is_hidden = |mark: &Mark| mark.tool == Tool::Hide;
-        let hidden: Vec<Mark> = marks.iter().filter(|m| is_hidden(m)).cloned().collect();
         // The user may have written the same path in another way.
         let is_same = |original: &PathBuf| {
             let original = original.canonicalize().ok();
@@ -1227,8 +1254,7 @@ impl Preview {
             .filter(|original| !is_same(original));
         let Some(original) = original else {
             // Its first file, or the same one again.
-            document.hidden.replace(hidden);
-            document.in_file.set(version);
+            document.in_file.replace(drawing.clone());
             document
                 .modified
                 .set(file.as_ref().map(|file| file.modified));
@@ -1237,8 +1263,9 @@ impl Preview {
             return self.files_changed();
         };
         self.files_changed();
-        let known = document.hidden.borrow().clone();
-        if hidden.iter().all(|mark| known.contains(mark)) {
+        let known = document.in_file.borrow().marks.clone();
+        let mut covered = drawing.marks.iter().filter(|mark| mark.tool == Tool::Hide);
+        if covered.all(|mark| known.contains(mark)) {
             return;
         }
         let text = format!(
@@ -1269,9 +1296,8 @@ impl Preview {
         let export = self.start_export(document);
         self.set_copy_title("Copying…");
         run_in_background(move || {
-            let data = export
-                .picture()
-                .and_then(|frame| export::png_data(&frame, export.scale));
+            let picture = export.snapshot.picture();
+            let data = picture.and_then(|frame| export::png_data(&frame, export.snapshot.scale));
             on_main(move |mtm| {
                 let result = data
                     .and_then(export::copy_to_clipboard)
@@ -1324,9 +1350,8 @@ impl Preview {
             let export = this.start_export(document.clone());
             run_in_background(move || {
                 let path = PathBuf::from(path);
-                let saved = export
-                    .picture()
-                    .and_then(|frame| export::save(&frame, export.scale, format, &path));
+                let (picture, scale) = (export.snapshot.picture(), export.snapshot.scale);
+                let saved = picture.and_then(|frame| export::save(&frame, scale, format, &path));
                 let result = saved.map(|()| format!("Saved “{}”", export::file_name(&path)));
                 on_main(move |mtm| export.finish(mtm, result, Some((path, format))));
             });
@@ -1367,21 +1392,12 @@ fn merge(mut old: Vec<Item>, found: Vec<Saved>, mut new_id: impl FnMut() -> usiz
 
 /// An export in progress, with the drawing as it was when it started.
 struct Export {
-    frame: Arc<Frame>,
-    scale: f64,
-    marks: Vec<Mark>,
-    crop: Option<PixelRect>,
-    version: usize,
+    snapshot: Snapshot,
     origin: MainThreadBound<(Retained<Preview>, Rc<Document>)>,
     work: Work,
 }
 
 impl Export {
-    /// The picture with the drawing on it.
-    fn picture(&self) -> Result<Arc<Frame>, String> {
-        marks::flatten(&self.frame, self.scale, &self.marks, self.crop)
-    }
-
     fn finish(
         self,
         mtm: MainThreadMarker,
@@ -1391,11 +1407,11 @@ impl Export {
         let (preview, document) = self.origin.get(mtm);
         let ok = result.is_ok();
         if ok {
-            document.exported.set(Some(self.version));
+            document.exported.set(Some(self.snapshot.drawing.id));
         }
         preview.finished(result);
         if let Some((path, Format::Png)) = saved.filter(|_| ok) {
-            preview.was_saved(document, &path, self.version, &self.marks);
+            preview.was_saved(document, &path, &self.snapshot.drawing);
         }
         // Last, because the app may quit here.
         self.work.finish(mtm, ok);

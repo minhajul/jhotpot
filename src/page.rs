@@ -10,7 +10,7 @@ use objc2_core_foundation::{CFRetained, CGPoint, CGRect};
 use objc2_core_graphics::{
     CGAssociateMouseAndMouseCursorPosition, CGEvent, CGEventFlags, CGEventSource,
     CGEventSourceStateID, CGEventTapLocation, CGEventType, CGMouseButton, CGRectContainsPoint,
-    CGScrollEventUnit, CGWarpMouseCursorPosition,
+    CGRectOffset, CGScrollEventUnit, CGWarpMouseCursorPosition,
 };
 
 use crate::capture::{Camera, CaptureError, PixelRect, Shot};
@@ -245,18 +245,9 @@ impl View for LiveView<'_> {
 
 /// Part of the window's picture that shows `area`.
 pub fn crop_for(camera: &Camera, window: &Window, area: CGRect) -> Result<PixelRect, CaptureError> {
-    let px = |v: f64, max: usize| ((v * camera.scale).round() as usize).min(max);
-    let (min, max, origin) = (area.min(), area.max(), window.bounds.origin);
-    let (x, y) = (
-        px(min.x - origin.x, camera.width),
-        px(min.y - origin.y, camera.height),
-    );
-    let crop = PixelRect {
-        x,
-        y,
-        width: px(max.x - origin.x, camera.width) - x,
-        height: px(max.y - origin.y, camera.height) - y,
-    };
+    let origin = window.bounds.origin;
+    let area = CGRectOffset(area, -origin.x, -origin.y);
+    let crop = PixelRect::nearest(area, camera.scale, camera.width, camera.height);
     if crop.width < 48 || crop.height < 48 {
         return Err("The scrollable area is too small.".into());
     }

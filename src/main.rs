@@ -39,26 +39,19 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSApplicationTerminateReply, NSBeep, NSImage, NSMenu, NSMenuDelegate, NSMenuItem,
-    NSSquareStatusItemLength, NSStatusBar, NSStatusItem, NSWindow, NSWorkspace,
+    NSApplicationTerminateReply, NSBeep, NSEventModifierFlags, NSImage, NSMenu, NSMenuDelegate,
+    NSMenuItem, NSSquareStatusItemLength, NSStatusBar, NSStatusItem, NSWindow, NSWorkspace,
 };
 use objc2_core_foundation::CGRect;
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString, ns_string};
 
 use capture::{Camera, CaptureError, Shot};
-use hotkeys::{Action, ESCAPE_ID, ESCAPE_KEY, HotKey, PAGE, SELECTION, Shortcut, WINDOW};
+use hotkeys::{ACTIONS, ESCAPE_ID, ESCAPE_KEY, HotKey, PAGE, SELECTION, Shortcut, WINDOW};
 use overlay::{Overlay, ProgressPanel, Selection};
 use permissions::{Permission, show_error};
 use settings::{After, Settings};
 use target::Window;
 use threads::{Work, later, on_main, run_in_background};
-
-/// The captures in the menu, with their images.
-const MENU: [(&Action, &str); 3] = [
-    (&PAGE, "arrow.up.and.down.text.horizontal"),
-    (&WINDOW, "macwindow"),
-    (&SELECTION, "rectangle.dashed"),
-];
 
 /// Main thread state.
 #[derive(Default)]
@@ -67,7 +60,7 @@ struct App {
     status_item: Option<Retained<NSStatusItem>>,
     /// The menu item about a missing permission, and the line below it.
     warning: Vec<Retained<NSMenuItem>>,
-    /// The menu items in the order of `MENU`.
+    /// The menu items in the order of `ACTIONS`.
     captures: Vec<Retained<NSMenuItem>>,
     /// The shortcuts work for as long as these exist.
     hot_keys: Vec<HotKey>,
@@ -196,10 +189,10 @@ fn set_up(mtm: MainThreadMarker, delegate: &Delegate) {
         ns_string!("Capture"),
         mtm,
     ));
-    let items = MENU.map(|(action, image)| {
+    let items = ACTIONS.map(|action| {
         let item = own_item(mtm, delegate, action.name, sel!(capture:), "");
         item.setTag(action.id as isize);
-        item.setImage(Some(&look::symbol(image, "")));
+        item.setImage(Some(&look::symbol(action.image, "")));
         menu.addItem(&item);
         item
     });
@@ -232,21 +225,24 @@ fn set_up(mtm: MainThreadMarker, delegate: &Delegate) {
 fn use_shortcuts() {
     pause_shortcuts();
     let items = app(|a| a.captures.clone());
-    for ((action, _), item) in MENU.iter().zip(items) {
+    for (action, item) in ACTIONS.into_iter().zip(items) {
         let shortcut = Shortcut::load(action);
         let hot_key = shortcut
             .as_ref()
             .and_then(|s| HotKey::register(action.id, s));
-        // The item works without one too; just do not promise a shortcut that does nothing.
-        let works = shortcut.as_ref().filter(|_| hot_key.is_some());
-        let key = works.map_or("", |shortcut| &shortcut.key);
+        let none = ("", NSEventModifierFlags::empty());
+        let ((key, flags), problem) = match (&shortcut, &hot_key) {
+            (Some(shortcut), Some(_)) => ((shortcut.key.as_str(), shortcut.flags()), None),
+            // The item works without one too; just do not promise a shortcut that does nothing.
+            (Some(_), None) => (
+                none,
+                Some(ns_string!("The shortcut is used by another app.")),
+            ),
+            (None, _) => (none, None),
+        };
         item.setKeyEquivalent(&NSString::from_str(key));
-        if let Some(shortcut) = works {
-            item.setKeyEquivalentModifierMask(shortcut.flags());
-        }
-        let taken = shortcut.is_some() && hot_key.is_none();
-        let taken = taken.then_some(ns_string!("The shortcut is used by another app."));
-        item.setToolTip(taken);
+        item.setKeyEquivalentModifierMask(flags);
+        item.setToolTip(problem);
         app(|a| a.hot_keys.extend(hot_key));
     }
 }

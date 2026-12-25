@@ -59,6 +59,28 @@ pub struct PixelRect {
     pub height: usize,
 }
 
+impl PixelRect {
+    /// The nearest whole pixels to an area in points, in a picture of `width` by `height` pixels.
+    pub fn nearest(area: CGRect, scale: f64, width: usize, height: usize) -> Self {
+        let pixel = |v: f64, limit: usize| (v * scale).round().clamp(0.0, limit as f64) as usize;
+        let (x, y) = (pixel(area.min().x, width), pixel(area.min().y, height));
+        Self {
+            x,
+            y,
+            width: pixel(area.max().x, width) - x,
+            height: pixel(area.max().y, height) - y,
+        }
+    }
+
+    pub fn to_points(self, scale: f64) -> CGRect {
+        let point = |v: usize| v as f64 / scale;
+        CGRect::new(
+            CGPoint::new(point(self.x), point(self.y)),
+            CGSize::new(point(self.width), point(self.height)),
+        )
+    }
+}
+
 /// Moves a retained object from the callback queue to the waiting thread.
 struct Handoff<T>(T);
 // SAFETY: the callback gives up its only reference when sending, so the object is never used from
@@ -365,6 +387,25 @@ mod tests {
             height,
             data,
         })
+    }
+
+    #[test]
+    fn pixels_and_points_fit_together() {
+        let area = CGRect::new(CGPoint::new(10.2, 5.4), CGSize::new(20.1, 500.0));
+        let pixels = PixelRect::nearest(area, 2.0, 300, 200);
+        let expected = PixelRect {
+            x: 20,
+            y: 11,
+            width: 41,
+            height: 189,
+        };
+        assert_eq!(pixels, expected);
+        assert_eq!(
+            PixelRect::nearest(pixels.to_points(2.0), 2.0, 300, 200),
+            expected
+        );
+        let outside = CGRect::new(CGPoint::new(-9.0, -9.0), CGSize::new(5.0, 5.0));
+        assert_eq!(PixelRect::nearest(outside, 2.0, 300, 200).width, 0);
     }
 
     #[test]

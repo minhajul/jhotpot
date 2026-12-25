@@ -87,6 +87,20 @@ pub fn save(frame: &Arc<Frame>, scale: f64, format: Format, path: &Path) -> Resu
     }
 }
 
+/// Saves without asking or replacing anything. Returns the path, which has a number if necessary.
+fn save_new(
+    frame: &Arc<Frame>,
+    scale: f64,
+    format: Format,
+    folder: &Path,
+    name: &str,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let path = free_path(folder, name, format.extension());
+    save(frame, scale, format, &path)?;
+    Ok(path)
+}
+
 /// Saves without asking, under the default name. Returns the file name.
 pub fn save_to_folder(
     frame: &Arc<Frame>,
@@ -94,9 +108,7 @@ pub fn save_to_folder(
     format: Format,
     folder: &Path,
 ) -> Result<String, String> {
-    std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-    let path = free_path(folder, &default_name(), format.extension());
-    save(frame, scale, format, &path)?;
+    let path = save_new(frame, scale, format, folder, &default_name())?;
     crate::library::remember_folder(&path);
     Ok(file_name(&path))
 }
@@ -130,11 +142,7 @@ pub fn tidy_drag_folder(age: Duration) {
 /// Writes a PNG to drag to another app. Returns its path.
 pub fn save_for_drag(frame: &Arc<Frame>, scale: f64, name: &str) -> Result<PathBuf, String> {
     tidy_drag_folder(Duration::from_secs(3600));
-    let folder = drag_folder();
-    std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-    let path = free_path(&folder, name, Format::Png.extension());
-    save(frame, scale, Format::Png, &path)?;
-    Ok(path)
+    save_new(frame, scale, Format::Png, &drag_folder(), name)
 }
 
 pub fn file_name(path: &Path) -> String {

@@ -13,6 +13,8 @@ use objc2_core_foundation::{
 };
 use objc2_foundation::{NSString, NSUserDefaults};
 
+use crate::settings::store_text;
+
 const COMMAND: u32 = 1 << 8;
 const SHIFT: u32 = 1 << 9;
 const OPTION: u32 = 1 << 11;
@@ -29,6 +31,8 @@ const MODIFIERS: [(u32, NSEventModifierFlags, char); 4] = [
 pub struct Action {
     pub id: u32,
     pub name: &'static str,
+    /// Of its symbol in the menu.
+    pub image: &'static str,
     /// Key code, modifiers and key. Key codes are the `kVK_*` values from Carbon's `Events.h`.
     default: (u32, u32, &'static str),
 }
@@ -36,22 +40,28 @@ pub struct Action {
 pub const PAGE: Action = Action {
     id: 1,
     name: "Entire Page",
+    image: "arrow.up.and.down.text.horizontal",
     default: (0x12, SHIFT | COMMAND, "1"),
 };
 pub const WINDOW: Action = Action {
     id: 2,
     name: "Window",
+    image: "macwindow",
     default: (0x13, SHIFT | COMMAND, "2"),
 };
 pub const SELECTION: Action = Action {
     id: 3,
     name: "Selection",
+    image: "rectangle.dashed",
     default: (0x16, SHIFT | COMMAND, "6"),
 };
 pub const ACTIONS: [&Action; 3] = [&PAGE, &WINDOW, &SELECTION];
 
-pub const ESCAPE_ID: u32 = 4;
+/// Not one of the actions, whose numbers go up from 1.
+pub const ESCAPE_ID: u32 = 0;
 pub const ESCAPE_KEY: u32 = 0x35;
+/// Backwards and forwards.
+pub const DELETE_KEYS: [u32; 2] = [0x33, 0x75];
 
 /// A key with its modifiers.
 #[derive(Clone, Debug)]
@@ -116,11 +126,7 @@ impl Shortcut {
     /// `None` turns it off.
     pub fn store(shortcut: Option<&Self>, action: &Action) {
         let text = shortcut.map_or(OFF.to_string(), Self::to_stored);
-        // SAFETY: a string is a valid type for the defaults.
-        unsafe {
-            NSUserDefaults::standardUserDefaults()
-                .setObject_forKey(Some(&NSString::from_str(&text)), &stored_as(action));
-        }
+        store_text(&stored_as(action), &text);
     }
 
     pub fn flags(&self) -> NSEventModifierFlags {
@@ -144,10 +150,9 @@ impl Shortcut {
         if let Some(other) = ACTIONS.iter().find(same) {
             return Err(format!("{self} is already used for {}.", other.name));
         }
-        // What was there from the start is fine, whatever macOS says.
-        if *self != Self::default_for(action)
-            && used_by_macos().contains(&(self.key_code, self.modifiers))
-        {
+        // Shift+Cmd+6 is in the list of macOS for Macs with a Touch Bar. The usual ones are fine.
+        let usual = ACTIONS.iter().any(|a| *self == Self::default_for(a));
+        if !usual && used_by_macos().contains(&(self.key_code, self.modifiers)) {
             return Err(format!("macOS already uses {self}."));
         }
         match HotKey::register(action.id, self) {
