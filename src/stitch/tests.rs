@@ -537,6 +537,6 @@ fn settle_check_ignores_noise_but_not_movement() {
         ..Default::default()
     };
     let a = Scene::default().view(&p, 100);
-    assert!(looks_same(&a, &noisy.view(&p, 100), BAR));
-    assert!(!looks_same(&a, &Scene::default().view(&p, 103), BAR));
+    assert_eq!(changed_share(&a, &noisy.view(&p, 100), BAR), 0.0);
+    assert!(changed_share(&a, &Scene::default().view(&p, 103), BAR) > 0.02);
 }

@@ -14,7 +14,7 @@ use objc2_core_graphics::{
 };
 
 use crate::capture::{Camera, CaptureError, PixelRect, Shot};
-use crate::stitch::{Frame, Step, Stitcher, looks_same};
+use crate::stitch::{Frame, Step, Stitcher, changed_share};
 use crate::target::{self, Window};
 use crate::thumbnail::Thumbnail;
 
@@ -174,16 +174,24 @@ struct Pace {
     react: Duration,
     /// How long nothing may change before the page counts as settled.
     quiet: Duration,
+    /// After this, go on although a small part of the page still changes.
+    restless: Duration,
     /// Go on after this, settled or not.
     give_up: Duration,
 }
 
+/// Share of the pixels that may be different in two pictures of the same view.
+const SAME: f64 = 0.0002;
+/// Share that an animation in a page may change. More than that may be the page still loading.
+const RESTLESS: f64 = 0.1;
+
 impl Pace {
-    const fn new(react: u64, quiet: u64, give_up: u64) -> Self {
+    const fn new(react: u64, quiet: u64, restless: u64, give_up: u64) -> Self {
         Self {
-            poll: Duration::from_millis(60),
+            poll: Duration::from_millis(30),
             react: Duration::from_millis(react),
             quiet: Duration::from_millis(quiet),
+            restless: Duration::from_millis(restless),
             give_up: Duration::from_millis(give_up),
         }
     }
@@ -192,8 +200,8 @@ impl Pace {
 /// What was joined before is still good.
 const NO_PICTURE: &str = "Stopped early: macOS did not deliver the next picture.";
 
-const NORMAL: Pace = Pace::new(500, 0, 2000);
-const SLOW: Pace = Pace::new(1500, 700, 6000);
+const NORMAL: Pace = Pace::new(300, 0, 500, 1500);
+const SLOW: Pace = Pace::new(1500, 700, 3000, 6000);
 
 /// A page in a window on screen.
 struct LiveView<'a> {
@@ -283,8 +291,9 @@ pub fn capture(
     join_page(&mut view, scale, pace, stop, progress)
 }
 
-/// Captures until two pictures in a row are the same. If `before` is given, it first waits a
-/// moment for the view to become different from it.
+/// Captures until two pictures in a row are the same, or until only a small part still changes,
+/// because some animations never end. If `before` is given, it first waits a moment for the view to
+/// become different from it.
 fn settled(
     view: &mut dyn View,
     before: Option<&Frame>,
@@ -298,14 +307,16 @@ fn settled(
     loop {
         sleep(pace.poll);
         let now = view.take()?;
-        let same = |other: &Frame| looks_same(other, &now, scrollbar);
-        let reacted = start.elapsed() > pace.react || !before.is_some_and(same);
-        let steady = last.as_ref().is_some_and(same);
-        if !steady {
+        let change = |other: &Frame| changed_share(other, &now, scrollbar);
+        let time = start.elapsed();
+        let reacted = time > pace.react || before.is_none_or(|b| change(b) > SAME);
+        let changed = last.as_ref().map_or(1.0, change);
+        if changed > SAME {
             last_change = Instant::now();
         }
-        let settled = reacted && steady && last_change.elapsed() >= pace.quiet;
-        if settled || start.elapsed() > pace.give_up || stop.load(Ordering::Relaxed) {
+        let steady = changed <= SAME && last_change.elapsed() >= pace.quiet;
+        let restless = changed <= RESTLESS && time > pace.restless;
+        if reacted && (steady || restless) || time > pace.give_up || stop.load(Ordering::Relaxed) {
             return Ok(Rc::new(now));
         }
         last = Some(now);
@@ -333,7 +344,7 @@ fn join_page(
         page.check(aim)?;
         page.scroll(aim, 50_000);
         let next = settled(page, Some(&view), scrollbar, pace, stop)?;
-        let at_top = looks_same(&view, &next, scrollbar);
+        let at_top = changed_share(&view, &next, scrollbar) <= RESTLESS;
         view = next;
         if at_top {
             break;
@@ -348,6 +359,7 @@ fn join_page(
     let mut problem = None;
     let mut moved = false;
     let mut unchanged = 0;
+    let mut bounces = 0;
     let view_height = view.height;
     let mut thumbnail = Thumbnail::new(view.width, THUMBNAIL_WIDTH);
     let mut top = 0;
@@ -378,6 +390,7 @@ fn join_page(
             problem = Some(message);
             break;
         }
+        let height = stitcher.height();
         let distance = (stitcher.free_height() as f64 / scale * STEP)
             .round()
             .max(20.0) as i32;
@@ -392,19 +405,36 @@ fn join_page(
             break;
         }
         let mut step = stitcher.push(Rc::clone(&view), expected);
-        if step == Step::NoMatch {
-            // One more try with a larger overlap, which also gives late content time to load.
-            let back = distance * 2 / 5;
+        // Go back up a bit for a larger overlap, which also gives late content time to load.
+        let mut left = distance;
+        for back in [distance * 2 / 5, distance * 7 / 20] {
+            if step != Step::NoMatch || stopped() {
+                break;
+            }
+            left -= back;
             page.scroll(aim, back);
             let Ok(next) = settled(page, Some(&view), scrollbar, pace, stop) else {
+                break;
+            };
+            view = next;
+            step = stitcher.push(Rc::clone(&view), (left as f64 * scale) as usize);
+        }
+        if stopped() {
+            break;
+        }
+        // Much less than asked for: the end of the page, which may bounce. Look again when it had
+        // time to come back, so that the bounce does not end up in the picture.
+        if matches!(step, Step::Appended(rows) if rows * 3 < expected) {
+            sleep(pace.react);
+            let Ok(next) = settled(page, None, scrollbar, pace, stop) else {
                 problem = Some(NO_PICTURE);
                 break;
             };
             view = next;
-            if stopped() {
-                break;
+            stitcher.push(Rc::clone(&view), 1);
+            if stitcher.height() <= height + 2 {
+                step = Step::Unchanged;
             }
-            step = stitcher.push(Rc::clone(&view), expected - (back as f64 * scale) as usize);
         }
         match step {
             Step::Started | Step::Appended(_) => {
@@ -412,14 +442,18 @@ fn join_page(
                 unchanged = 0;
             }
             Step::Unchanged => {
+                // The end, unless the scrolling went to something else under the pointer, such as a
+                // list inside the page. So try the other places as well. This also gives content
+                // time that only loads at the bottom.
                 unchanged += 1;
-                if !moved && aim + 1 < AIMS.len() {
-                    aim += 1;
-                } else {
-                    // Ask twice, in case more content loads at the bottom, and more often on a
-                    // blank view, which looks the same while it moves.
-                    done = unchanged >= if stitcher.is_blank() { 5 } else { 2 };
-                }
+                aim = (aim + 1) % AIMS.len();
+                // A blank view looks the same while it moves.
+                done = unchanged >= if stitcher.is_blank() { 5 } else { AIMS.len() };
+            }
+            Step::Back(_) => {
+                // The end of the page bounced. Once may also be something else.
+                bounces += 1;
+                done = bounces >= 2;
             }
             Step::NoMatch => {
                 problem = Some(
@@ -441,19 +475,23 @@ fn join_page(
     if stopped() {
         messages.push("Stopped before the end of the page.");
     }
-    let fits = !moved && problem.is_none() && !stopped();
-    if notes.fixed_side {
-        messages.push("Something beside the content did not scroll and may look repeated or cut.");
-    }
-    if notes.estimated {
-        messages.push("The height of a blank or repeating part is estimated.");
-    }
+    let remark = if !moved && problem.is_none() && !stopped() {
+        Some("the page did not scroll")
+    } else if notes.fixed_side {
+        Some("parts that do not scroll may repeat")
+    } else if notes.moving {
+        Some("something moved during the capture")
+    } else if notes.estimated {
+        Some("the height of a blank part is estimated")
+    } else {
+        None
+    };
     let note = (!messages.is_empty()).then(|| messages.join(" "));
     Ok(stitcher.finish().map(|frame| Shot {
         frame: Arc::new(frame),
         scale,
         note,
-        remark: fits.then_some("the page did not scroll"),
+        remark,
         map: Some(map),
     }))
 }

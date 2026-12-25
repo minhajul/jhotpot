@@ -17,8 +17,8 @@ and selections too.
 [Permissions](#permissions) · [Limitations](#limitations)
 
 > [!NOTE]
-> Jhotpot is new. Joining pages is well tested with generated images, but the app has not been tried
-> with many real apps and websites yet. If a page comes out wrong, please
+> Jhotpot is new. Joining pages is tested with generated images and with pages of about 15 well-known
+> websites in Chrome, but not yet with many other apps and browsers. If a page comes out wrong, please
 > [report it](https://github.com/minhajul/jhotpot/issues).
 
 ## Install
@@ -128,7 +128,9 @@ SIGN_IDENTITY="Name of your certificate" ./build.sh
 
 - Chrome and similar browsers take a few seconds to say where the page is, the first time in a while.
   The menu bar icon is an hourglass until then.
-- Pages that never hold still, with video or animation, can end early. The preview tells you.
+- Pages that change size or shape while you scroll, as some product pages do, can end early. The
+  preview tells you.
+- What moves by itself, such as a video, may not fit exactly where two pictures were joined.
 - A sidebar that stays in place while the page scrolls is repeated or cut.
 - In long blank or repeating parts, the height is an estimate. In rare cases, identical rows can be
   joined at the wrong one without a warning.
@@ -143,10 +145,11 @@ SIGN_IDENTITY="Name of your certificate" ./build.sh
 
 1. It finds the part that scrolls and goes to the top.
 2. It takes a picture, scrolls by about 70% of the visible height, and waits for the page to settle.
-3. It compares the new picture with the last one, row by row, to measure how far the page really moved.
-   The distance it asked for is only a hint.
-4. It joins the two where their rows match. Sticky headers and footers never match there, so they appear
-   once. Without a reliable match, it tries once more with a larger overlap, then stops.
+3. It cuts both pictures into thousands of small pieces and counts how far each one moved. Menus that
+   stay in place and animations do not agree with the rest, so the real distance stands out. The
+   distance it asked for only decides when two answers are equally good.
+4. It joins the two where nothing is fixed or moving. Without a clear answer, it goes back up for a
+   larger overlap, twice if needed, then stops.
 
 ## Development
 

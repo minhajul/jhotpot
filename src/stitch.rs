@@ -50,6 +50,9 @@ pub enum Step {
     Appended(usize),
     /// The frame shows the same content as the previous one.
     Unchanged,
+    /// The view is this many rows higher up than in the previous frame, for example because the end
+    /// of a page bounced. The output now ends with this frame.
+    Back(usize),
     /// No reliable match. Nothing was added and the frame was dropped.
     NoMatch,
     /// The height limit was reached; the output is complete.
@@ -63,6 +66,8 @@ pub struct Notes {
     pub fixed_side: bool,
     /// A join in a blank or perfectly repeating area had to rely on the scroll distance.
     pub estimated: bool,
+    /// Something was moving by itself where two frames were joined, so it may not fit exactly.
+    pub moving: bool,
 }
 
 const BANDS: usize = 24;
@@ -76,6 +81,8 @@ const CELL_TOLERANCE: u16 = 3 * FIX as u16;
 const MIN_EVIDENCE: usize = 5;
 /// Shortest run of rows that can hold a join.
 const MIN_RUN: usize = 12;
+/// Pieces that have to agree on a distance before it counts.
+const MIN_VOTES: u32 = 40;
 /// How far a scroll may be off and still count as "as expected".
 const HINT_SLACK: usize = 2;
 
@@ -187,6 +194,18 @@ struct Sticky {
     same_bottom: usize,
 }
 
+/// The distance most pieces of the picture agree on.
+#[derive(Clone, Copy, Debug)]
+struct Vote {
+    offset: usize,
+    /// Their share of all pieces that could have.
+    share: f64,
+    /// The same share for the next best distance.
+    rival: f64,
+    /// The best distance close to the expected one, with its share.
+    expected: Option<(usize, f64)>,
+}
+
 /// The two frames being compared, old and new.
 struct Pair<'a> {
     old: &'a Frame,
@@ -198,6 +217,17 @@ struct Pair<'a> {
 }
 
 impl Pair<'_> {
+    /// As if the frames had come in the other order.
+    fn swapped(&self) -> Self {
+        Pair {
+            old: self.new,
+            new: self.old,
+            old_sig: self.new_sig,
+            new_sig: self.old_sig,
+            ..*self
+        }
+    }
+
     fn has_detail(&self, y: usize, offset: usize, mask: u32) -> bool {
         (self.new_sig.edges[y] | self.old_sig.edges[y + offset]) & mask != 0
     }
@@ -436,14 +466,145 @@ impl Pair<'_> {
             .fold(0, |mask, b| mask | 1 << b)
     }
 
-    /// Returns the alignment and whether some columns had to be ignored to find it.
-    fn align(&self, hint: usize) -> (Search, bool) {
+    /// For each row, the pieces with detail that are the same at the same place in both frames, such
+    /// as a menu, or a background that does not scroll.
+    fn fixed_pieces(&self) -> Vec<u32> {
+        (0..self.height)
+            .map(|y| {
+                let detail = self.new_sig.edges[y] & self.old_sig.edges[y];
+                detail & !self.new_sig.diff(y, self.old_sig, y)
+            })
+            .collect()
+    }
+
+    /// Counts how many small pieces of the picture moved by each distance. Unlike `search`, this
+    /// does not need whole rows to agree, so it works on pages where a lot stays in place or
+    /// changes by itself. The right distance stands out, because pieces only agree by chance at the
+    /// others.
+    fn vote(&self, hint: usize) -> Option<Vote> {
+        let h = self.height;
+        let fixed = self.fixed_pieces();
+        let count = |offset: usize| {
+            let (mut agree, mut all) = (0, 0);
+            for y in 0..h - offset {
+                let free = !(fixed[y] | fixed[y + offset]);
+                let (new, old) = (self.new_sig.edges[y], self.old_sig.edges[y + offset]);
+                all += ((new | old) & free).count_ones();
+                let both = new & old & free;
+                if both != 0 {
+                    let diff = self.new_sig.diff(y, self.old_sig, y + offset);
+                    agree += (both & !diff).count_ones();
+                }
+            }
+            (agree, all)
+        };
+        let share = |(agree, all): (u32, u32)| agree as f64 / all.max(1) as f64;
+        let enough = |votes: &(u32, u32)| votes.0 >= MIN_VOTES;
+        let votes: Vec<(u32, u32)> = (0..h - MIN_RUN)
+            .map(|d| if d == 0 { (0, 0) } else { count(d) })
+            .collect();
+        let most = |distances: std::ops::Range<usize>, except: Option<usize>| {
+            distances
+                .filter(|&d| enough(&votes[d]) && except.is_none_or(|e| d.abs_diff(e) > 3))
+                .map(|d| (d, share(votes[d])))
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+        };
+        let all = 1..votes.len();
+        let (offset, best) = most(all.clone(), None)?;
+        let near = hint.saturating_sub(HINT_SLACK).max(1)..(hint + HINT_SLACK + 1).min(all.end);
+        Some(Vote {
+            offset,
+            share: best,
+            rival: most(all, Some(offset)).map_or(0.0, |rival| rival.1),
+            expected: most(near, None),
+        })
+    }
+
+    fn align(&self, hint: usize) -> Search {
+        let vote = self.vote(hint);
+        if let Some(v) = vote {
+            let off = v.offset.abs_diff(hint);
+            // The further from the expected distance, the clearer it has to be.
+            let (share, lead) = match off {
+                _ if off <= HINT_SLACK => (0.2, 2.0),
+                _ if off <= hint / 4 => (0.15, 2.0),
+                _ => (0.3, 3.0),
+            };
+            if v.share >= share && v.share >= lead * v.rival {
+                return Search::Found(self.place(v.offset, hint));
+            }
+            // Two distances can both be right, when a menu moves less than the content. Different
+            // pieces speak for each then, so together they are at most all there are. In repeating
+            // content, the same pieces speak for both.
+            if let Some((offset, share)) = v.expected {
+                let other = if offset.abs_diff(v.offset) <= 3 {
+                    v.rival
+                } else {
+                    v.share
+                };
+                if share >= 0.25 && share + other <= 0.8 && share >= 0.7 * other {
+                    return Search::Found(self.place(offset, hint));
+                }
+            }
+        }
+        match self.search_rows(hint) {
+            Search::Nothing => {}
+            found => return found,
+        }
+        match vote {
+            // Repeating content that also changes: no distance stands out, but the expected one is
+            // as good as any.
+            Some(Vote {
+                expected: Some((offset, share)),
+                ..
+            }) if share >= 0.15 => Search::Estimated(self.place(offset, hint)),
+            _ => Search::Nothing,
+        }
+    }
+
+    /// The part of the overlap in which to join, for a known distance.
+    fn place(&self, offset: usize, hint: usize) -> Candidate {
+        let sticky = self.sticky(ALL_BANDS);
+        if let Some(c) = self
+            .evaluate(offset, hint, ALL_BANDS, sticky)
+            .filter(|c| c.covered)
+        {
+            return c;
+        }
+        // Rows do not agree well enough to tell where the content is. Leave out bars at the top of
+        // the new frame and at the bottom of the old one, and some room for their plain edges.
+        let (h, end) = (self.height, self.height - offset);
+        let fixed = self.fixed_pieces();
+        let bar = |y: &usize| fixed[*y].count_ones() >= 3;
+        let room = h / 30;
+        let top = (0..h / 3).rev().find(bar).map_or(0, |y| y + room);
+        let bottom = (h * 2 / 3..h).find(bar).unwrap_or(h);
+        let bottom = bottom.saturating_sub(if bottom < h { room } else { 0 });
+        let (lo, hi) = (top.min(end), bottom.saturating_sub(offset).min(end));
+        let (lo, hi) = if hi >= lo + MIN_RUN {
+            (lo, hi)
+        } else {
+            (0, end)
+        };
+        Candidate {
+            offset,
+            lo,
+            hi,
+            evidence: 0,
+            clean: false,
+            covered: true,
+        }
+    }
+
+    /// Finds the alignment by looking for whole rows that agree. For content that has too little
+    /// detail to vote on.
+    fn search_rows(&self, hint: usize) -> Search {
         let whole = 1..self.height;
         let sticky = self.sticky(ALL_BANDS);
         let mut estimate = Search::Nothing;
         for s in [sticky, Sticky::default()] {
             match self.search(whole.clone(), hint, ALL_BANDS, s) {
-                found @ Search::Found(_) => return (found, false),
+                found @ Search::Found(_) => return found,
                 e @ Search::Estimated(_) if matches!(estimate, Search::Nothing) => estimate = e,
                 _ => {}
             }
@@ -452,7 +613,7 @@ impl Pair<'_> {
             }
         }
         if !matches!(estimate, Search::Nothing) {
-            return (estimate, false);
+            return estimate;
         }
         // A sidebar that does not scroll at all.
         let fixed = self.fixed_bands(sticky);
@@ -461,7 +622,7 @@ impl Pair<'_> {
             let sticky = self.sticky(moving);
             let result = self.search(whole.clone(), hint, moving, sticky);
             if matches!(result, Search::Found(_)) {
-                return (result, true);
+                return result;
             }
         }
         // Something beside the content changed in another way (a sidebar that just became
@@ -476,26 +637,52 @@ impl Pair<'_> {
             // Search everywhere, so that repeating content still shows up as ambiguous.
             let result = self.search(whole, hint, mask, sticky);
             if matches!(&result, Search::Found(c) if near.contains(&c.offset)) {
-                return (result, true);
+                return result;
             }
         }
-        (Search::Nothing, false)
+        Search::Nothing
     }
 
-    /// Row of the new frame where it takes over: a plain row near the middle of the run if there
-    /// is one, so that a join never runs through text.
-    fn seam(&self, c: &Candidate) -> Option<usize> {
-        let quarter = (c.hi - c.lo) / 4;
+    /// Row of the new frame where it takes over, and what is wrong with it. Prefers plain rows near
+    /// the middle, where nothing is fixed or moves by itself, so that joins do not run through text.
+    fn seam(&self, c: &Candidate) -> Option<(usize, Notes)> {
+        const NEAR: usize = 4;
+        let fixed = self.fixed_pieces();
+        let (h, offset) = (self.height, c.offset);
+        let rows =
+            |y: usize, around: usize| y.saturating_sub(around)..(y + around + 1).min(h - offset);
+        let wrong = |y: usize| self.new_sig.diff(y, self.old_sig, y + offset);
+        // Some pieces of a text look the same by chance, but those fit the movement as well.
+        let stuck = |y: usize| (fixed[y] | fixed[y + offset]) & wrong(y);
+        let cost: Vec<u32> = (0..h - offset)
+            .map(|y| {
+                let detail = self.new_sig.edges[y] | self.old_sig.edges[y + offset];
+                4 * wrong(y).count_ones() + detail.count_ones()
+            })
+            .collect();
+        let quarter = if c.clean { (c.hi - c.lo) / 4 } else { 0 };
         let middle = (c.lo + c.hi) / 2;
-        (c.lo + quarter..c.hi - quarter)
-            .filter(|&y| {
-                (self.new_sig.diff(y, self.old_sig, y + c.offset)).count_ones() * 2 <= BANDS as u32
-            })
-            .min_by_key(|&y| {
-                let differs = self.new_sig.diff(y, self.old_sig, y + c.offset) != 0;
-                let detail = self.has_detail(y, c.offset, ALL_BANDS);
-                (differs, detail, y.abs_diff(middle))
-            })
+        let seam = (c.lo + quarter..c.hi - quarter).min_by_key(|&y| {
+            let around: u32 = rows(y, NEAR).map(|y| cost[y]).sum();
+            (
+                16 * cost[y] + around + y.abs_diff(middle) as u32 / 8,
+                y.abs_diff(middle),
+            )
+        })?;
+        // A menu has gaps between its lines, so look a bit further.
+        let mut stuck_rows = [0; BANDS];
+        for y in rows(seam, 5 * NEAR) {
+            for (b, count) in stuck_rows.iter_mut().enumerate() {
+                *count += stuck(y) >> b & 1;
+            }
+        }
+        let is_stuck = stuck_rows.iter().any(|&count| count >= 3);
+        let notes = Notes {
+            fixed_side: is_stuck,
+            moving: rows(seam, NEAR).any(|y| wrong(y) & !stuck(y) != 0) && !is_stuck,
+            estimated: false,
+        };
+        Some((seam, notes))
     }
 
     fn identical(&self) -> bool {
@@ -609,14 +796,26 @@ impl Stitcher {
         if pair.identical() {
             return Step::Unchanged;
         }
-        let (found, ignored_columns) = pair.align(expected);
-        let (c, estimated) = match found {
+        let (c, estimated) = match pair.align(expected) {
             Search::Found(c) => (c, false),
             _ if pair.mostly_identical() => return Step::Unchanged,
             Search::Estimated(c) if self.hint_trusted => (c, true),
-            _ => return Step::NoMatch,
+            _ => {
+                let back = pair.swapped().vote(1);
+                let Some(v) = back.filter(|v| v.share >= 0.4 && v.share >= 3.0 * v.rival) else {
+                    return Step::NoMatch;
+                };
+                // The output ends with the previous frame, whose last rows are out of view now.
+                let rows = v
+                    .offset
+                    .min(self.out.len() / (frame.width * 4) - frame.height);
+                self.out.truncate(self.out.len() - rows * frame.width * 4);
+                self.changed_from = self.out.len() / (frame.width * 4) - frame.height;
+                self.prev = Some((frame, sig));
+                return Step::Back(rows);
+            }
         };
-        let Some(seam) = pair.seam(&c) else {
+        let Some((seam, notes)) = pair.seam(&c) else {
             return Step::NoMatch;
         };
 
@@ -641,10 +840,12 @@ impl Stitcher {
         let bottom = frame.height - (c.hi + c.offset);
         self.covered = (header.max(c.lo) + footer.max(bottom)).min(frame.height / 2);
         if !estimated {
-            self.hint_trusted = c.offset.abs_diff(expected) <= HINT_SLACK;
+            // A few pixels do not matter where nothing can be seen, which is when it is used.
+            self.hint_trusted = c.offset.abs_diff(expected) <= HINT_SLACK.max(expected / 64);
         }
         self.notes.estimated |= estimated;
-        self.notes.fixed_side |= ignored_columns;
+        self.notes.fixed_side |= notes.fixed_side;
+        self.notes.moving |= notes.moving;
         self.prev = Some((frame, sig));
         self.limit(Step::Appended(c.offset))
     }
@@ -671,15 +872,14 @@ impl Stitcher {
     }
 }
 
-/// Whether two captures look the same, ignoring tiny differences. Used to wait for scrolling and
-/// loading to settle, so it samples rows instead of checking them all. The rightmost `scrollbar`
-/// pixels are ignored, because scrollbars fade in and out.
-pub fn looks_same(a: &Frame, b: &Frame, scrollbar: usize) -> bool {
+/// Share of the pixels that are clearly different in two captures, from 0 to 1. Used to wait for
+/// scrolling and loading to settle, so it samples rows instead of checking them all. The rightmost
+/// `scrollbar` pixels are ignored, because scrollbars fade in and out.
+pub fn changed_share(a: &Frame, b: &Frame, scrollbar: usize) -> f64 {
     if (a.width, a.height) != (b.width, b.height) {
-        return false;
+        return 1.0;
     }
     let width = a.usable_width(scrollbar);
-    let limit = width * a.height.div_ceil(3) / 5000;
     let mut different = 0;
     for y in (0..a.height).step_by(3) {
         let (ra, rb) = (&a.row(y)[..width * 4], &b.row(y)[..width * 4]);
@@ -691,12 +891,9 @@ pub fn looks_same(a: &Frame, b: &Frame, scrollbar: usize) -> bool {
                 .zip(rb.as_chunks::<4>().0)
                 .filter(|(p, q)| (0..3).any(|i| p[i].abs_diff(q[i]) > 10))
                 .count();
-            if different > limit {
-                return false;
-            }
         }
     }
-    true
+    different as f64 / (width * a.height.div_ceil(3)) as f64
 }
 
 #[cfg(test)]

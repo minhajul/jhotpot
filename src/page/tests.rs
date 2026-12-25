@@ -12,6 +12,7 @@ const PACE: Pace = Pace {
     poll: Duration::ZERO,
     react: Duration::from_millis(12),
     quiet: Duration::ZERO,
+    restless: Duration::from_millis(25),
     give_up: Duration::from_millis(60),
 };
 
@@ -76,6 +77,9 @@ struct FakeView {
     fails_after: usize,
     stops_after: usize,
     pauses: Cell<usize>,
+    /// Rows by which the end of the page bounces, and for how many pictures it still does.
+    bounce: usize,
+    bouncing: usize,
 }
 
 impl FakeView {
@@ -98,6 +102,8 @@ impl FakeView {
             fails_after: usize::MAX,
             stops_after: usize::MAX,
             pauses: Cell::new(0),
+            bounce: 0,
+            bouncing: 0,
         }
     }
 
@@ -150,6 +156,11 @@ impl View for Stoppable<'_> {
         }
         let start = v.top * W * 4;
         let mut data = v.page[start..start + VIEW * W * 4].to_vec();
+        if v.bouncing > 0 {
+            v.bouncing -= 1;
+            data.drain(..v.bounce * W * 4);
+            data.resize(VIEW * W * 4, 240);
+        }
         fill(&mut data, 0, 0, W, v.header, 90);
         fill(&mut data, 0, VIEW - v.footer, W, v.footer, 60);
         if v.animated > 0 {
@@ -173,6 +184,9 @@ impl View for Stoppable<'_> {
             return;
         }
         let points = (points as f64 * v.accuracy) as i64;
+        if v.target as i64 - points > v.last_top() as i64 && v.bounce > 0 {
+            v.bouncing = 6;
+        }
         v.target = (v.target as i64 - points).clamp(0, v.last_top() as i64) as usize;
     }
 
@@ -226,6 +240,15 @@ fn does_not_trust_the_scroll_distance() {
     for accuracy in [0.35, 0.8, 1.15] {
         let mut view = FakeView::new(page(1600));
         view.accuracy = accuracy;
+        assert_complete(&mut view);
+    }
+}
+
+#[test]
+fn a_bounce_at_the_end_is_not_content() {
+    for height in [1500, 1620, 1711] {
+        let mut view = FakeView::new(page(height));
+        view.bounce = 26;
         assert_complete(&mut view);
     }
 }
