@@ -118,7 +118,10 @@ Without a certificate, macOS takes every build for a different app. The switches
 still look on, but no longer count. Click **Allow…** in the settings; Jhotpot clears the old answer and
 macOS asks again.
 
-To avoid this, sign with a certificate of your own:
+To avoid this, make a certificate once. In Keychain Access, choose **Certificate Assistant > Create a
+Certificate…** from the menu at the top of the screen, with the name `Jhotpot Dev`, the identity type
+**Self-Signed Root** and the certificate type **Code Signing**. `build.sh` uses it from then on. For a
+certificate with another name:
 
 ```sh
 SIGN_IDENTITY="Name of your certificate" ./build.sh

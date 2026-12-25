@@ -1,5 +1,6 @@
 #!/bin/bash
-# Builds dist/Jhotpot.app. Set SIGN_IDENTITY to sign with a certificate instead of ad hoc.
+# Builds dist/Jhotpot.app. Signs it with the certificate named in SIGN_IDENTITY, or else with one
+# called "Jhotpot Dev" if there is one, or else ad hoc.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -35,6 +36,10 @@ cat > "$app/Contents/Info.plist" <<EOF
 EOF
 plutil -lint -s "$app/Contents/Info.plist"
 
-codesign --force --options runtime --sign "${SIGN_IDENTITY:--}" "$app"
+identity=${SIGN_IDENTITY:-}
+if [ -z "$identity" ] && security find-identity -p codesigning | grep -q '"Jhotpot Dev"'; then
+    identity="Jhotpot Dev"
+fi
+codesign --force --options runtime --sign "${identity:--}" "$app"
 codesign --verify --strict "$app"
-echo "Built $app ($(stat -f %z "$app/Contents/MacOS/Jhotpot") bytes)"
+echo "Built $app, signed ${identity:-ad hoc} ($(stat -f %z "$app/Contents/MacOS/Jhotpot") bytes)"
