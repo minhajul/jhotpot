@@ -20,7 +20,7 @@ use objc2_core_graphics::{
 use objc2_foundation::{NSNumber, NSString, ns_string};
 
 use crate::drawing::draw_frame;
-use crate::hotkeys::ESCAPE;
+use crate::hotkeys::ESCAPE_KEY;
 use crate::look::{self, Card, paint_sheet};
 use crate::page::{Joined, Progress};
 use crate::threads::on_main;
@@ -158,7 +158,7 @@ define_class!(
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
-            if event.keyCode() as u32 == ESCAPE.key_code {
+            if event.keyCode() as u32 == ESCAPE_KEY {
                 self.finish(None);
             }
         }

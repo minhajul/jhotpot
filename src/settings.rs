@@ -23,9 +23,10 @@ use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
 use crate::access::Access;
 use crate::export::{Format, Paper};
-use crate::hotkeys::{ENTIRE_PAGE, SELECTION, VISIBLE_PART};
-use crate::look::{self, Card};
+use crate::hotkeys::{self, ACTIONS};
+use crate::look::Card;
 use crate::permissions::{activate, show_error};
+use crate::recorder::{HINT, Recorder};
 use crate::sheet::{GAP, MARGIN, Rows, WIDTH, button, card, heading};
 use crate::threads::later;
 
@@ -148,7 +149,7 @@ struct Controls {
     page: Retained<Card>,
     access: Retained<Access>,
     /// The cards below the permissions.
-    cards: [Retained<Card>; 2],
+    cards: [Retained<Card>; 3],
     /// The permissions are being checked every second.
     watching: Cell<bool>,
     after: Retained<NSPopUpButton>,
@@ -159,6 +160,7 @@ struct Controls {
     only_page: Retained<NSSwitch>,
     slow_pages: Retained<NSSwitch>,
     login: Retained<NSSwitch>,
+    shortcuts: [Retained<Recorder>; 3],
 }
 
 define_class!(
@@ -196,6 +198,16 @@ define_class!(
                 settings.store();
                 self.show_folder(&settings);
             }
+        }
+
+        #[unsafe(method(resetShortcuts:))]
+        fn reset_shortcuts(&self, _: Option<&AnyObject>) {
+            let controls = self.controls();
+            // Ends recording.
+            controls.window.makeFirstResponder(None);
+            hotkeys::reset();
+            crate::use_shortcuts();
+            controls.shortcuts.iter().for_each(|recorder| recorder.refresh());
         }
 
         #[unsafe(method(loginChanged:))]
@@ -297,7 +309,7 @@ impl Controller {
         let only_page = this.switch(settings.only_page, changed);
         let slow_pages = this.switch(settings.slow_pages, changed);
         let login = this.switch(false, sel!(loginChanged:));
-        let options = card(mtm, 2, 2);
+        let options = card(mtm, 2, 1);
         let mut rows = Rows::new(options.clone());
         rows.add(
             "Hide browser tabs and toolbar",
@@ -310,15 +322,15 @@ impl Controller {
             &slow_pages,
         );
         rows.add("Open at login", "", &login);
-        let keys = [
-            (&ENTIRE_PAGE, "Page"),
-            (&VISIBLE_PART, "Window"),
-            (&SELECTION, "Selection"),
-        ];
-        let keys = keys.map(|(shortcut, name)| format!("⇧⌘{} {name}", shortcut.key));
-        let quiet = NSColor::secondaryLabelColor();
-        let keys = look::label(mtm, &keys.join("    "), 13.0, look::regular(), &quiet);
-        rows.add("Shortcuts", "", &keys);
+        let keys = card(mtm, 1, 3);
+        let mut rows = Rows::new(keys.clone());
+        let reset = button(mtm, "Reset", &this, sel!(resetShortcuts:));
+        let message = rows.add("Shortcuts", HINT, &reset);
+        let shortcuts = ACTIONS.map(|action| {
+            let recorder = Recorder::new(mtm, action, &message);
+            rows.add(action.name, "", &recorder);
+            recorder
+        });
 
         // SAFETY: the designated initializer, called once on a new object. We own the window
         // through `Retained`, so AppKit must not release it as well.
@@ -351,6 +363,7 @@ impl Controller {
         page.add(access.card(), MARGIN, heading.frame().size.height);
         page.addSubview(&captures);
         page.addSubview(&options);
+        page.addSubview(&keys);
         // Only scrolls on a small screen.
         let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), CGRect::ZERO);
         scroll.setAutomaticallyAdjustsContentInsets(false);
@@ -364,7 +377,7 @@ impl Controller {
             window,
             page,
             access,
-            cards: [captures, options],
+            cards: [captures, options, keys],
             watching: Cell::new(false),
             after,
             format,
@@ -374,6 +387,7 @@ impl Controller {
             only_page,
             slow_pages,
             login,
+            shortcuts,
         });
         this.show_folder(&settings);
         this.enable_what_counts();

@@ -48,6 +48,8 @@ Applications folder.
 | Window      | Shift+Cmd+2 | The active window as it looks now                      |
 | Selection   | Shift+Cmd+6 | A rectangle that you drag, with its size in pixels     |
 
+You can change these shortcuts in the [settings](#settings).
+
 **While an entire page is captured,** leave the window alone. The panel marks the last two pictures in
 yellow and blue, and the part where they were joined in green. Press Stop or Esc to end early and keep
 what you have. If Jhotpot cannot find the part that scrolls, it asks you to drag a rectangle over it.
@@ -124,7 +126,8 @@ Choose **Settings…** in the menu.
 Without a preview, the menu bar icon turns into a check mark for a moment when the picture is ready. If
 something may be wrong with it, the preview opens anyway.
 
-To change the shortcuts, edit the top of `src/hotkeys.rs` and build again.
+**To change a shortcut,** click it at the bottom of the settings and press the new keys. Delete turns it
+off, Esc keeps the old one. Jhotpot refuses keys that macOS uses or that apps need, such as Cmd+C.
 
 ## Permissions
 
