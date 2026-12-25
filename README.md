@@ -11,7 +11,9 @@ and selections too.
 - **Honest about problems.** If part of a page could not be joined reliably, Jhotpot stops and tells
   you.
 - **Draw on it.** Arrows, boxes, pen, text, and a black box that really removes what it covers.
-- **Small and private.** About 0.6 MB, practically no CPU when idle, and it never uses the network.
+- **All your captures in one window.** Go through what you saved, and draw on it later. They stay
+  ordinary files in your own folders.
+- **Small and private.** About 0.7 MB, practically no CPU when idle, and it never uses the network.
 
 [Install](#install) · [Capture](#capture) · [Captures](#captures) · [Draw](#draw) · [Settings](#settings) ·
 [Permissions](#permissions) · [Limitations](#limitations)
@@ -34,7 +36,8 @@ open dist/Jhotpot.app
 ```
 
 Look for two overlapping squares in the menu bar; there is no Dock icon. The first time, the
-settings open to help you with the [permissions](#permissions). To keep the app, move it to your Applications folder.
+settings open to help you with the [permissions](#permissions). To keep the app, move it to your
+Applications folder.
 
 ## Capture
 
@@ -56,7 +59,7 @@ what you have. If Jhotpot cannot find the part that scrolls, it asks you to drag
 | Save as PNG | Cmd+S              | Saves it at full resolution                             |
 | Save as PDF |                    | Splits it into pages, between lines of text if possible |
 | Undo, redo  | Cmd+Z, Shift+Cmd+Z | For everything you draw                                 |
-| Delete      | Cmd+Delete         | Moves the file to the Trash                             |
+| Delete      | Cmd+Delete         | Removes the selected mark, or else the whole capture    |
 | Close       | Esc                | Deselects a mark and puts the tool away first           |
 
 Pinch to zoom. A long page has a map on the right: click or drag in it to go somewhere. A yellow strip
@@ -65,14 +68,16 @@ at the top warns you if part of the picture may be missing or wrong.
 ## Captures
 
 **Captures…** in the menu shows the captures you saved, as a stack with the newest on top. Click one, or
-use the up and down arrow keys, to see it, draw on it, copy it or save it. Right-click for more.
+use the up and down arrow keys, to see it, draw on it, copy it or save it. Right-click it to show it in
+the Finder or to move it to the Trash.
 
 - **They are just your files.** Jhotpot keeps no copies and no list, only the names of the folders you
   saved to. It recognises its own PNG files there, also after you rename them, and looks for others
   with Spotlight. PDFs are not shown.
 - **Drawing on a saved capture makes a copy.** The original stays as it is. If you hide something, it is
   still visible in the original, so Jhotpot offers to move that to the Trash.
-- **A new capture is “Not saved”** until you save it, and gone when you close the window.
+- **A new capture is “Not saved”** until you save it, and gone when you close the window. Jhotpot asks
+  first if there are several, or if you have drawn on one.
 
 macOS may ask once whether Jhotpot may read the folder, for example the Desktop. Captures that are only
 in iCloud have an empty card until you open them, because macOS has to download them first.
@@ -157,6 +162,7 @@ SIGN_IDENTITY="Name of your certificate" ./build.sh
   of memory.
 - Scrollbars that are visible during the capture are in the picture.
 - The pointer moves briefly for every scroll and is put back afterwards.
+- The captures window shows the newest 500 captures.
 - Texts that you draw have a single line.
 - Colours are converted to sRGB.
 
