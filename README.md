@@ -72,13 +72,15 @@ at the top warns you if part of the picture may be missing or wrong.
 
 **Captures…** in the menu shows the captures you saved, as a stack with the newest on top. Click one, or
 use the up and down arrow keys, to see it, draw on it, copy it or save it. Right-click it to show it in
-the Finder or to move it to the Trash.
+the Finder or to move it to the Trash. **Drag a card** into a folder, a mail or a chat to share it.
 
 - **They are just your files.** Jhotpot keeps no copies and no list, only the names of the folders you
   saved to. It recognises its own PNG files there, also after you rename them, and looks for others
   with Spotlight. PDFs are not shown.
 - **Drawing on a saved capture makes a copy.** The original stays as it is. If you hide something, it is
   still visible in the original, so Jhotpot offers to move that to the Trash.
+- **Dragging gives away what you see,** with your drawing and crop, also before you save. For that,
+  Jhotpot writes a temporary file, and removes it when it is an hour old or at the next start.
 - **A new capture is “Not saved”** until you save it, and gone when you close the window. Jhotpot asks
   first if there are several, or if you have drawn on one.
 

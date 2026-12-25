@@ -181,6 +181,8 @@ fn main() {
 }
 
 fn set_up(mtm: MainThreadMarker, delegate: &Delegate) {
+    // Left over from last time.
+    run_in_background(|| export::tidy_drag_folder(Duration::ZERO));
     let installed = hotkeys::install(shortcut_pressed);
     let menu = NSMenu::new(mtm);
     menu.setDelegate(Some(ProtocolObject::from_ref(delegate)));

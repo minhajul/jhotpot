@@ -4,7 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -17,12 +17,12 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAnimatablePropertyContainer, NSAnimationContext, NSAppearanceCustomization,
-    NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle, NSButton, NSColor, NSImage,
-    NSImageSymbolConfiguration, NSMenu, NSMenuToolbarItem, NSModalResponse, NSModalResponseOK,
-    NSSavePanel, NSScreen, NSSegmentSwitchTracking, NSSegmentedControl, NSTextField, NSToolbar,
-    NSToolbarDelegate, NSToolbarDisplayMode, NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem,
-    NSToolbarItemVisibilityPriorityHigh, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
-    NSWindowToolbarStyle, NSWorkspace,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle, NSButton, NSColor, NSEvent,
+    NSImage, NSImageSymbolConfiguration, NSMenu, NSMenuToolbarItem, NSModalResponse,
+    NSModalResponseOK, NSSavePanel, NSScreen, NSSegmentSwitchTracking, NSSegmentedControl,
+    NSTextField, NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode,
+    NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem, NSToolbarItemVisibilityPriorityHigh,
+    NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowToolbarStyle, NSWorkspace,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -179,6 +179,8 @@ struct PreviewIvars {
     loading: Cell<bool>,
     /// Items that are being read.
     reading: RefCell<Vec<usize>>,
+    /// The last capture that was written to be dragged, with the version of its drawing.
+    dragged: RefCell<Option<(Weak<Document>, usize, PathBuf)>>,
 }
 
 define_class!(
@@ -291,6 +293,21 @@ define_class!(
         #[unsafe(method(stackScrolled:))]
         fn stack_scrolled(&self, _: Option<&AnyObject>) {
             self.load_pictures();
+        }
+
+        #[unsafe(method(dragCapture:))]
+        fn drag_capture(&self, event: &NSEvent) {
+            self.drag_selected(event);
+        }
+
+        #[unsafe(method(captureDropped:))]
+        fn capture_dropped(&self, _: Option<&AnyObject>) {
+            // Another app has it now, just like after copying.
+            if let Some((document, version, _)) = &*self.ivars().dragged.borrow()
+                && let Some(document) = document.upgrade()
+            {
+                document.exported.set(Some(*version));
+            }
         }
 
         #[unsafe(method(showInFinder:))]
@@ -496,6 +513,7 @@ impl Preview {
             outdated: Cell::new(false),
             loading: Cell::new(false),
             reading: RefCell::default(),
+            dragged: RefCell::default(),
         });
         // SAFETY: the designated initializer of NSObject.
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -950,6 +968,63 @@ impl Preview {
         self.let_go();
     }
 
+    /// Gives the selected capture to the pointer as a file. That is its own, unless it looks different
+    /// there: somebody who has covered something must not hand it out uncovered.
+    fn drag_selected(&self, event: &NSEvent) {
+        let ivars = self.ivars();
+        let Some(id) = ivars.stack.selected() else {
+            return;
+        };
+        let document = self.with_item(id, |item| item.document.clone()).flatten();
+        let file = self.file_of(id);
+        let as_in_file = document.as_ref().is_none_or(|d| d.is_as_in_file());
+        if let Some(file) = file.as_ref().filter(|_| as_in_file) {
+            ivars.dragged.take();
+            return ivars.stack.drag_out(file, event);
+        }
+        let Some(document) = document else { return };
+        let (marks, crop, version) = document.picture.changes();
+        let known = ivars.dragged.borrow().clone();
+        if let Some((_, _, path)) = known.filter(|(d, v, path)| {
+            Weak::ptr_eq(d, &Rc::downgrade(&document)) && *v == version && path.is_file()
+        }) {
+            return ivars.stack.drag_out(&path, event);
+        }
+        // It takes a moment to write it, so the dragging starts a bit later.
+        let name = edited_name(file.as_deref());
+        let (frame, scale) = (document.frame.clone(), document.scale);
+        let state = (self.retain(), document, event.retain());
+        let state = MainThreadBound::new(state, self.mtm());
+        run_in_background(move || {
+            let path = marks::flatten(&frame, scale, &marks, crop)
+                .and_then(|picture| export::save_for_drag(&picture, scale, &name));
+            on_main(move |mtm| {
+                let (this, document, event) = state.get(mtm);
+                match path {
+                    Ok(path) => this.drag_ready(document, version, path, event),
+                    Err(message) => {
+                        show_error(mtm, "The capture could not be exported", &message);
+                    }
+                }
+            });
+        });
+    }
+
+    fn drag_ready(&self, document: &Rc<Document>, version: usize, file: PathBuf, event: &NSEvent) {
+        let ivars = self.ivars();
+        ivars
+            .dragged
+            .replace(Some((Rc::downgrade(document), version, file.clone())));
+        if ivars.closed.get() || ivars.stack.selected() != Some(document.id) {
+            return;
+        }
+        if NSEvent::pressedMouseButtons() & 1 == 1 {
+            ivars.stack.drag_out(&file, event);
+        } else {
+            self.set_status("ready to drag now");
+        }
+    }
+
     /// Moves the selected file to the Trash, or drops a capture that is not saved.
     fn remove_selected(&self) {
         let ivars = self.ivars();
@@ -1148,6 +1223,7 @@ impl Preview {
         let Some(original) = original else {
             // Its first file, or the same one again.
             document.hidden.replace(hidden);
+            document.in_file.set(version);
             document
                 .modified
                 .set(file.as_ref().map(|file| file.modified));
@@ -1216,11 +1292,11 @@ impl Preview {
         let panel = NSSavePanel::savePanel(self.mtm());
         // A file stays as it is; what is drawn on it is saved as a copy next to it.
         let original = self.file_of(document.id);
-        let stem = original.as_ref().and_then(|path| path.file_stem());
-        let name = stem.map_or_else(export::default_name, |stem| {
-            format!("{} edited", stem.to_string_lossy())
-        });
-        let name = format!("{name}.{}", format.extension());
+        let name = format!(
+            "{}.{}",
+            edited_name(original.as_deref()),
+            format.extension()
+        );
         if let Some(folder) = original.as_ref().and_then(|path| path.parent()) {
             panel.setDirectoryURL(NSURL::from_directory_path(folder).as_deref());
         }
@@ -1252,6 +1328,14 @@ impl Preview {
         });
         panel.beginSheetModalForWindow_completionHandler(&self.ivars().window, &handler);
     }
+}
+
+/// Name without extension for a changed copy of `original`, or for a new capture.
+fn edited_name(original: Option<&Path>) -> String {
+    let stem = original.and_then(|path| path.file_stem());
+    stem.map_or_else(export::default_name, |stem| {
+        format!("{} edited", stem.to_string_lossy())
+    })
 }
 
 /// Adds and removes files, and keeps everything that is not in a file. What stays keeps its id, so the

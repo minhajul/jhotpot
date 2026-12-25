@@ -34,6 +34,8 @@ pub struct Document {
     pub exported: Cell<Option<usize>>,
     /// Version of the drawing that is in a file. A copy on the clipboard is soon gone.
     pub saved: Cell<usize>,
+    /// Version of the drawing that its own file shows. Different after saving a copy.
+    pub in_file: Cell<usize>,
     /// What is hidden in the file itself, so that nobody can see it there.
     pub hidden: RefCell<Vec<Mark>>,
 }
@@ -103,6 +105,7 @@ impl Document {
             remark: remark.unwrap_or_default(),
             exported: Cell::new(modified.map(|_| 0)),
             saved: Cell::new(0),
+            in_file: Cell::new(0),
             hidden: RefCell::default(),
         })
     }
@@ -111,6 +114,12 @@ impl Document {
     pub fn has_unsaved_changes(&self) -> bool {
         self.picture
             .has_unsaved_changes(self.exported.get().unwrap_or(0))
+    }
+
+    /// Whether its own file, if it has one, looks the way this does. Ends typing as well.
+    pub fn is_as_in_file(&self) -> bool {
+        let in_file = self.in_file.get();
+        self.picture.is_unchanged() && in_file == 0 || self.picture.version() == in_file
     }
 
     /// Whether the drawing would be gone without this. Ends typing as well.

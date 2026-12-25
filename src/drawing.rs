@@ -721,6 +721,11 @@ impl PictureView {
         (drawing.marks().to_vec(), drawing.crop(), drawing.version())
     }
 
+    /// Version of the drawing, without text that is still being typed.
+    pub fn version(&self) -> usize {
+        self.ivars().drawing.borrow().version()
+    }
+
     /// Whether the picture is as it was.
     pub fn is_unchanged(&self) -> bool {
         self.finish_typing(true);
@@ -729,7 +734,7 @@ impl PictureView {
 
     /// Whether there are changes that are not part of the export of version `exported`.
     pub fn has_unsaved_changes(&self, exported: usize) -> bool {
-        !self.is_unchanged() && self.ivars().drawing.borrow().version() != exported
+        !self.is_unchanged() && self.version() != exported
     }
 
     fn edit_text(&self, index: usize) {

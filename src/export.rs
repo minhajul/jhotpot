@@ -3,6 +3,7 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG};
 use objc2_core_foundation::{
@@ -98,6 +99,42 @@ pub fn save_to_folder(
     save(frame, scale, format, &path)?;
     crate::library::remember_folder(&path);
     Ok(file_name(&path))
+}
+
+/// Where files are for captures that are dragged to other apps without being saved. These read them
+/// when they like, so nobody knows when they are done.
+fn drag_folder() -> PathBuf {
+    // Tests must not remove what the real app has there.
+    let name = if cfg!(test) {
+        "jhotpot-test.drag"
+    } else {
+        "com.jhotpot.app.drag"
+    };
+    std::env::temp_dir().join(name)
+}
+
+/// Removes files for dragging that are older than `age`.
+pub fn tidy_drag_folder(age: Duration) {
+    let files = std::fs::read_dir(drag_folder())
+        .into_iter()
+        .flatten()
+        .flatten();
+    for file in files {
+        let modified = file.metadata().and_then(|data| data.modified());
+        if modified.is_ok_and(|time| time.elapsed().is_ok_and(|passed| passed >= age)) {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
+}
+
+/// Writes a PNG to drag to another app. Returns its path.
+pub fn save_for_drag(frame: &Arc<Frame>, scale: f64, name: &str) -> Result<PathBuf, String> {
+    tidy_drag_folder(Duration::from_secs(3600));
+    let folder = drag_folder();
+    std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let path = free_path(&folder, name, Format::Png.extension());
+    save(frame, scale, Format::Png, &path)?;
+    Ok(path)
 }
 
 pub fn file_name(path: &Path) -> String {
@@ -323,6 +360,17 @@ mod tests {
         let second = save_to_folder(&frame, 2.0, Format::Png, &directory.join("new")).unwrap();
         assert_ne!(first, second);
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn files_for_dragging_do_not_stay() {
+        let frame = page(60, 40, |_| false);
+        let path = save_for_drag(&frame, 2.0, "drag test").unwrap();
+        assert!(path.is_file());
+        tidy_drag_folder(Duration::from_secs(60));
+        assert!(path.is_file());
+        tidy_drag_folder(Duration::ZERO);
+        assert!(!path.exists());
     }
 
     #[test]
