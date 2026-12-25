@@ -5,9 +5,11 @@
 
 mod access;
 mod capture;
+mod document;
 mod drawing;
 mod export;
 mod hotkeys;
+mod library;
 mod look;
 mod marks;
 mod overlay;
@@ -16,6 +18,7 @@ mod permissions;
 mod preview;
 mod settings;
 mod sheet;
+mod stack;
 mod stitch;
 mod target;
 mod threads;
@@ -110,7 +113,7 @@ define_class!(
 
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _: &NSApplication) -> NSApplicationTerminateReply {
-            if !preview::may_quit(self.mtm()) {
+            if !preview::may_quit() {
                 NSApplicationTerminateReply::TerminateCancel
             } else if threads::quit_must_wait() {
                 NSApplicationTerminateReply::TerminateLater
@@ -141,6 +144,12 @@ define_class!(
         #[unsafe(method(capture:))]
         fn capture(&self, item: &NSMenuItem) {
             shortcut_pressed(item.tag() as u32);
+        }
+
+        #[unsafe(method(showCaptures:))]
+        fn show_captures(&self, _: Option<&AnyObject>) {
+            preview::show_stack(self.mtm());
+            forget_shown_windows();
         }
 
         #[unsafe(method(showSettings:))]
@@ -203,6 +212,9 @@ fn set_up(mtm: MainThreadMarker, delegate: &Delegate) {
         menu.addItem(&item);
     }
     menu.addItem(&NSMenuItem::separatorItem(mtm));
+    let captures = own_item(mtm, delegate, "Captures…", sel!(showCaptures:), "");
+    captures.setImage(Some(&look::symbol("square.stack", "")));
+    menu.addItem(&captures);
     let settings = own_item(mtm, delegate, "Settings…", sel!(showSettings:), ",");
     settings.setImage(Some(&look::symbol("gearshape", "")));
     menu.addItem(&settings);
@@ -241,6 +253,7 @@ fn edit_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
         ("Paste", sel!(paste:), "v"),
         ("Select All", sel!(selectAll:), "a"),
         ("Save", sel!(savePng:), "s"),
+        ("Move to Trash", sel!(removeCapture:), "\u{8}"),
         ("Close", sel!(performClose:), "w"),
     ] {
         edit.addItem(&menu_item(mtm, title, action, key));
@@ -432,7 +445,7 @@ fn scroll_page(mtm: MainThreadMarker, window: Window, area: CGRect) {
 
 /// Starts a capture that can be cancelled and must not have our windows in the way.
 fn begin() {
-    let mut hidden = preview::windows();
+    let mut hidden: Vec<_> = preview::window().into_iter().collect();
     hidden.extend(settings::window());
     hidden.retain(|window| window.isVisible());
     for window in &hidden {

@@ -280,7 +280,8 @@ pub fn bitmap_context(
     }
 }
 
-fn to_frame(image: &CGImage, crop: Option<PixelRect>) -> Result<Frame, CaptureError> {
+/// The pixels of an image, or of a part of it.
+pub fn to_frame(image: &CGImage, crop: Option<PixelRect>) -> Result<Frame, CaptureError> {
     let cropped = crop.and_then(|c| {
         let origin = CGPoint::new(c.x as f64, c.y as f64);
         let size = CGSize::new(c.width as f64, c.height as f64);

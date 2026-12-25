@@ -420,11 +420,7 @@ impl PictureView {
         let shift = event.modifierFlags().contains(NSEventModifierFlags::Shift);
         let step = if shift { 10.0 } else { 1.0 };
         let (dx, dy) = match event.keyCode() {
-            51 | 117 => {
-                ivars.drawing.borrow_mut().remove(index);
-                self.changed();
-                return true;
-            }
+            51 | 117 => return self.remove_selection(),
             123 => (-step, 0.0),
             124 => (step, 0.0),
             125 => (0.0, step),
@@ -436,6 +432,16 @@ impl PictureView {
         drop(drawing);
         self.changed();
         true
+    }
+
+    /// Removes the selected mark. Returns whether there was one.
+    pub fn remove_selection(&self) -> bool {
+        let selected = self.ivars().drawing.borrow().selected();
+        if let Some(index) = selected {
+            self.ivars().drawing.borrow_mut().remove(index);
+            self.changed();
+        }
+        selected.is_some()
     }
 
     /// `None` puts the tools away.
