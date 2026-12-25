@@ -2,7 +2,9 @@
 //! toolbar with the drawing tools, Save and Copy.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,10 +18,11 @@ use objc2::{
     ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSAppearanceCustomization, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle,
-    NSButton, NSColor, NSImage, NSImageSymbolConfiguration, NSMenu, NSMenuItem, NSMenuToolbarItem,
-    NSModalResponse, NSModalResponseOK, NSSavePanel, NSScreen, NSSegmentSwitchTracking,
-    NSSegmentedControl, NSText, NSTextField, NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode,
+    NSAnimatablePropertyContainer, NSAnimationContext, NSAppearanceCustomization,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle, NSButton, NSColor, NSImage,
+    NSImageSymbolConfiguration, NSMenu, NSMenuItem, NSMenuToolbarItem, NSModalResponse,
+    NSModalResponseOK, NSSavePanel, NSScreen, NSSegmentSwitchTracking, NSSegmentedControl, NSText,
+    NSTextField, NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode,
     NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem, NSToolbarItemVisibilityPriorityHigh,
     NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowToolbarStyle, NSWorkspace,
 };
@@ -143,6 +146,10 @@ struct PreviewIvars {
     /// Tells the threads that load small pictures to stop.
     closed: Arc<AtomicBool>,
     loading: Cell<bool>,
+    /// Files next to the selected one, read before they are needed.
+    ahead: RefCell<Vec<(usize, Shot)>>,
+    /// Items that are being read.
+    reading: RefCell<HashSet<usize>>,
 }
 
 define_class!(
@@ -440,6 +447,8 @@ impl Preview {
             busy: Cell::new(false),
             closed: Arc::default(),
             loading: Cell::new(false),
+            ahead: RefCell::default(),
+            reading: RefCell::default(),
         });
         // SAFETY: the designated initializer of NSObject.
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -626,9 +635,12 @@ impl Preview {
     }
 
     fn selected_file(&self) -> Option<PathBuf> {
-        let selected = self.ivars().stack.selected()?;
+        self.file_of(self.ivars().stack.selected()?)
+    }
+
+    fn file_of(&self, id: usize) -> Option<PathBuf> {
         let items = self.ivars().items.borrow();
-        let item = items.iter().find(|item| item.id == selected)?;
+        let item = items.iter().find(|item| item.id == id)?;
         item.file.as_ref().map(|file| file.path.clone())
     }
 
@@ -636,42 +648,94 @@ impl Preview {
     fn show_selected(&self) {
         let ivars = self.ivars();
         let selected = ivars.stack.selected();
-        // Let go of files that were only looked at.
+        let near = self.near_selected();
+        // Let go of files that were only looked at, except those next to this one.
         for item in ivars.items.borrow_mut().iter_mut() {
-            let done = item.file.is_some() && Some(item.id) != selected;
-            if done
-                && item
-                    .document
-                    .as_ref()
-                    .is_some_and(|d| !d.has_unsaved_marks())
-            {
+            let done = item.file.is_some() && Some(item.id) != selected && !near.contains(&item.id);
+            let drawn = |d: &Rc<Document>| d.has_unsaved_marks();
+            if done && !item.document.as_ref().is_some_and(drawn) {
                 item.document = None;
             }
         }
+        ivars
+            .ahead
+            .borrow_mut()
+            .retain(|(id, _)| near.contains(id) || Some(*id) == selected);
+
         let document = {
             let items = ivars.items.borrow();
             let item = items.iter().find(|item| Some(item.id) == selected);
             item.and_then(|item| item.document.clone())
         };
-        if document.is_some() {
-            return self.show_document(document);
-        }
-        let (Some(id), Some(path)) = (selected, self.selected_file()) else {
-            return self.show_document(None);
+        let ready = {
+            let mut ahead = ivars.ahead.borrow_mut();
+            let index = ahead.iter().position(|(id, _)| Some(*id) == selected);
+            index.map(|index| ahead.swap_remove(index))
         };
+        match (document, ready, selected) {
+            (Some(document), ..) => self.show_document(Some(document)),
+            (None, Some((id, shot)), _) => self.opened(id, Ok(shot)),
+            (None, None, Some(id)) if self.file_of(id).is_some() => self.read(id),
+            _ => self.show_document(None),
+        }
+        // The next one is probably above or below, so have it ready.
+        for id in near {
+            self.read_ahead(id);
+        }
+    }
+
+    /// The cards above and below the selected one.
+    fn near_selected(&self) -> Vec<usize> {
+        let items = self.ivars().items.borrow();
+        let selected = self.ivars().stack.selected();
+        let Some(index) = items.iter().position(|item| Some(item.id) == selected) else {
+            return Vec::new();
+        };
+        let near = [index.checked_add(1), index.checked_sub(1)];
+        let near = near.into_iter().flatten().filter_map(|i| items.get(i));
+        near.map(|item| item.id).collect()
+    }
+
+    fn read_ahead(&self, id: usize) {
+        /// Bytes of a file. Larger ones would take a lot of memory just in case.
+        const LIMIT: u64 = 25_000_000;
+        let ivars = self.ivars();
+        let open = |item: &Item| item.id == id && item.document.is_some();
+        let known = ivars.items.borrow().iter().any(open)
+            || ivars.ahead.borrow().iter().any(|(ready, _)| *ready == id);
+        let size = self.file_of(id).and_then(|path| path.metadata().ok());
+        if !known && size.is_some_and(|data| data.len() <= LIMIT) {
+            self.read(id);
+        }
+    }
+
+    /// Reads a file on a worker thread, and shows it if it is still the selected one then.
+    fn read(&self, id: usize) {
+        let Some(path) = self.file_of(id) else { return };
+        if !self.ivars().reading.borrow_mut().insert(id) {
+            return;
+        }
         let this = MainThreadBound::new(self.retain(), self.mtm());
         run_in_background(move || {
             let shot = library::open(&path);
-            on_main(move |mtm| this.get(mtm).opened(id, shot));
+            on_main(move |mtm| {
+                let this = this.get(mtm);
+                let ivars = this.ivars();
+                ivars.reading.borrow_mut().remove(&id);
+                if ivars.closed.load(Ordering::Relaxed) {
+                    return;
+                }
+                if ivars.stack.selected() == Some(id) {
+                    this.opened(id, shot);
+                } else if let (Ok(shot), true) = (shot, this.near_selected().contains(&id)) {
+                    ivars.ahead.borrow_mut().push((id, shot));
+                }
+            });
         });
     }
 
     fn opened(&self, id: usize, shot: Result<Shot, String>) {
         let ivars = self.ivars();
-        if ivars.stack.selected() != Some(id) || ivars.closed.load(Ordering::Relaxed) {
-            // The user has gone on to another one.
-            return;
-        }
         let document = match shot {
             Ok(shot) => self.document(shot),
             Err(message) => {
@@ -691,6 +755,48 @@ impl Preview {
         self.show_document(Some(document));
     }
 
+    /// Puts `new` in place of `old`, with a short fade between them.
+    fn fade_to(&self, new: &NSView, old: Option<&NSView>) {
+        const TIME: f64 = 0.16;
+        let place = &self.ivars().place;
+        // What is left of an earlier fade, when the user is quick.
+        for view in place.subviews().iter() {
+            if !std::ptr::eq(&*view, new) && !old.is_some_and(|old| std::ptr::eq(&*view, old)) {
+                view.removeFromSuperview();
+            }
+        }
+        let calm = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+        let Some(old) = old.filter(|old| !calm && !std::ptr::eq(*old, new)) else {
+            new.setAlphaValue(1.0);
+            place.addSubview(new);
+            return old
+                .filter(|old| !std::ptr::eq(*old, new))
+                .into_iter()
+                .for_each(|old| {
+                    old.removeFromSuperview();
+                });
+        };
+        old.setAlphaValue(1.0);
+        new.setAlphaValue(0.0);
+        // Above the old one, which stays visible until it is covered.
+        place.addSubview(new);
+        let view = new.retain();
+        let changes = RcBlock::new(move |context: NonNull<NSAnimationContext>| {
+            // SAFETY: the context is valid during the call.
+            unsafe { context.as_ref() }.setDuration(TIME);
+            view.animator().setAlphaValue(1.0);
+        });
+        let (this, old) = (self.retain(), old.retain());
+        let done = RcBlock::new(move || {
+            let current = this.ivars().current.borrow();
+            // Unless the user has gone back to it.
+            if !current.as_ref().is_some_and(|current| current.view == old) {
+                old.removeFromSuperview();
+            }
+        });
+        NSAnimationContext::runAnimationGroup_completionHandler(&changes, Some(&done));
+    }
+
     /// Undo, redo and delete are only there when they can do something.
     fn update_toolbar(&self) {
         if let Some(toolbar) = self.ivars().window.toolbar() {
@@ -701,20 +807,22 @@ impl Preview {
     fn show_document(&self, document: Option<Rc<Document>>) {
         let ivars = self.ivars();
         let old = ivars.current.replace(document.clone());
-        if let Some(old) = old {
-            old.view.removeFromSuperview();
-        }
         ivars.empty.setHidden(document.is_some());
         ivars.copy_button.setEnabled(document.is_some());
         ivars.tools.setEnabled(document.is_some());
         let Some(document) = document else {
+            ivars
+                .place
+                .subviews()
+                .iter()
+                .for_each(|view| view.removeFromSuperview());
             ivars.styles.setHidden(true);
             self.update_toolbar();
             return ivars.window.setSubtitle(ns_string!(""));
         };
         // The window may have another size than when it was shown last.
         document.view.setFrame(ivars.place.bounds());
-        ivars.place.addSubview(&document.view);
+        self.fade_to(&document.view, old.as_ref().map(|old| &*old.view));
         document.picture.deselect();
         document.picture.set_style(self.style());
         let tool = ivars.tools.selectedSegment().max(0) as usize;
@@ -925,6 +1033,10 @@ impl Preview {
         // Saved over itself, so the card shows an old picture.
         if original.as_ref() == Some(&path) {
             self.ivars().stack.forget_picture(id);
+            self.ivars()
+                .ahead
+                .borrow_mut()
+                .retain(|(ready, _)| *ready != id);
         }
         self.update_stack();
         self.refresh();

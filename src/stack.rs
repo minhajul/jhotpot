@@ -9,8 +9,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSColor, NSCompositingOperation, NSEvent, NSGraphicsContext, NSMenu, NSMenuItem,
-    NSRectFillUsingOperation, NSScrollView, NSView,
+    NSAnimatablePropertyContainer, NSAnimationContext, NSColor, NSCompositingOperation, NSEvent,
+    NSGraphicsContext, NSMenu, NSMenuItem, NSRectFillUsingOperation, NSScrollView, NSView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGRectContainsPoint, CGRectInset, CGRectIntersectsRect};
@@ -264,9 +264,31 @@ impl StackView {
             .iter()
             .position(|e| Some(e.id) == id);
         if let Some(index) = index {
-            self.scrollRectToVisible(CGRectInset(card(index), 0.0, -MARGIN));
+            self.glide_to(CGRectInset(card(index), 0.0, -MARGIN));
         }
         self.setNeedsDisplay(true);
+    }
+
+    /// Scrolls just far enough to show `rect`, without a jump.
+    fn glide_to(&self, rect: CGRect) {
+        let Some(scroll) = self.enclosingScrollView() else {
+            return;
+        };
+        let (clip, visible) = (scroll.contentView(), scroll.documentVisibleRect());
+        let y = if rect.min().y < visible.min().y {
+            rect.min().y
+        } else if rect.max().y > visible.max().y {
+            rect.max().y - visible.size.height
+        } else {
+            return;
+        };
+        let last = (self.frame().size.height - visible.size.height).max(0.0);
+        NSAnimationContext::beginGrouping();
+        NSAnimationContext::currentContext().setDuration(0.16);
+        clip.animator()
+            .setBoundsOrigin(CGPoint::new(0.0, y.clamp(0.0, last)));
+        NSAnimationContext::endGrouping();
+        scroll.reflectScrolledClipView(&clip);
     }
 
     pub fn set_entries(&self, entries: Vec<Entry>) {
