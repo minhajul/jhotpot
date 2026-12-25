@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG};
+use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString};
 use objc2_core_foundation::{
     CFDictionary, CFMutableData, CFNumber, CFRetained, CFString, CFType, CFURL, CGPoint, CGRect,
     CGSize,
@@ -14,7 +14,7 @@ use objc2_core_graphics::{
     CGContext, CGDataConsumer, CGPDFContextBeginPage, CGPDFContextClose, CGPDFContextCreate,
     CGPDFContextEndPage,
 };
-use objc2_foundation::{NSData, NSDate, NSDateFormatter, NSLocale, ns_string};
+use objc2_foundation::{NSData, NSDate, NSDateFormatter, NSLocale, NSString, ns_string};
 use objc2_image_io::{
     CGImageDestination, kCGImagePropertyDPIHeight, kCGImagePropertyDPIWidth,
     kCGImagePropertyPNGDictionary, kCGImagePropertyPNGSoftware,
@@ -182,6 +182,17 @@ pub fn copy_to_clipboard(data: Vec<u8>) -> Result<(), String> {
         .ok_or("The clipboard did not accept the image.".into())
 }
 
+pub fn copy_text(text: &str) -> Result<(), String> {
+    let pasteboard = NSPasteboard::generalPasteboard();
+    pasteboard.clearContents();
+    // SAFETY: the type is a constant string.
+    let kind = unsafe { NSPasteboardTypeString };
+    pasteboard
+        .setString_forType(&NSString::from_str(text), kind)
+        .then_some(())
+        .ok_or("The clipboard did not accept the text.".into())
+}
+
 /// The whole image as PNG data, for the clipboard.
 pub fn png_data(frame: &Arc<Frame>, scale: f64) -> Result<Vec<u8>, String> {
     let data = CFMutableData::new(None, 0).ok_or("There is not enough memory.")?;
@@ -258,7 +269,7 @@ fn pdf_data(frame: &Arc<Frame>, scale: f64, paper: Paper) -> Result<Vec<u8>, Str
 
 /// Splits the image into pages of at most `page` rows. Each cut goes through the lowest run of
 /// plain rows in the last quarter of the page, or at the full height if there is none.
-fn split_pages(frame: &Frame, page: usize, scrollbar: usize) -> Vec<Range<usize>> {
+pub fn split_pages(frame: &Frame, page: usize, scrollbar: usize) -> Vec<Range<usize>> {
     let page = page.max(4);
     let mut pages = Vec::new();
     let mut start = 0;

@@ -30,7 +30,7 @@ use objc2_foundation::{
 };
 use objc2_uniform_type_identifiers::UTType;
 
-use crate::capture::Shot;
+use crate::capture::{PixelRect, Shot};
 use crate::document::{self, Document, Snapshot};
 use crate::drawing::{Mode, PictureView, TOOLS};
 use crate::export::{self, Format};
@@ -41,6 +41,7 @@ use crate::permissions::{activate, confirm, show_error};
 use crate::settings::Settings;
 use crate::stack::{Entry, STACK_WIDTH, StackView, THUMBNAIL};
 use crate::stitch::Frame;
+use crate::text;
 use crate::threads::{Work, later, on_main, run_in_background};
 use crate::thumbnail::small;
 use crate::viewer::{MAP_WIDTH, needs_map};
@@ -154,6 +155,8 @@ struct PreviewIvars {
     /// Holds colours and widths. Only visible while they make a difference.
     styles: Retained<Card>,
     copy_button: Retained<NSButton>,
+    /// A message over the picture.
+    toast: RefCell<Option<Retained<Card>>>,
     /// Size of the picture and the hint that the subtitle was last updated for.
     shown: Cell<((usize, usize), &'static str)>,
     color: Cell<Color>,
@@ -252,6 +255,20 @@ define_class!(
         #[unsafe(method(copy:))]
         fn copy_image(&self, _: Option<&AnyObject>) {
             self.copy();
+        }
+
+        #[unsafe(method(copyText:))]
+        fn copy_all_text(&self, _: Option<&AnyObject>) {
+            self.copy_text(None);
+        }
+
+        #[unsafe(method(readArea:))]
+        fn read_area(&self, _: Option<&AnyObject>) {
+            if let Some(picture) = self.picture()
+                && !self.copy_text(picture.area())
+            {
+                picture.clear_area();
+            }
         }
 
         #[unsafe(method(savePng:))]
@@ -391,6 +408,8 @@ define_class!(
                 "press V to move or change what you drew"
             } else if picture.is_cropping() {
                 "drag the edges or a new area, then press Return"
+            } else if picture.is_reading() {
+                "drag over the text to copy"
             } else {
                 ""
             };
@@ -509,6 +528,7 @@ impl Preview {
             widths: widths.clone(),
             styles: styles.clone(),
             copy_button: copy_button.clone(),
+            toast: RefCell::default(),
             shown: Cell::default(),
             color: Cell::new(color),
             width: Cell::new(width),
@@ -1310,6 +1330,119 @@ impl Preview {
                     preview.get(mtm).set_copy_title("Copy");
                 });
             });
+        });
+    }
+
+    /// Copies the text in an area of the picture, or in all that is kept of it. What was covered
+    /// stays covered. Returns whether it has started.
+    fn copy_text(&self, area: Option<PixelRect>) -> bool {
+        let Some(document) = self.ready() else {
+            return false;
+        };
+        self.ivars().busy.set(true);
+        self.show_toast("Reading the text…");
+        let mut snapshot = document.snapshot();
+        if area.is_some() {
+            snapshot.drawing.crop = area;
+        }
+        let state = Arc::new(MainThreadBound::new((self.retain(), document), self.mtm()));
+        let waiting = Arc::downgrade(&state);
+        later(Duration::from_secs(4), move |mtm| {
+            let Some(state) = waiting.upgrade() else {
+                return;
+            };
+            let (this, _) = state.get(mtm);
+            if this.ivars().busy.get() {
+                this.show_toast(
+                    "Reading the text… The first time, macOS needs a minute or two to get ready.",
+                );
+            }
+        });
+        run_in_background(move || {
+            let text = snapshot.picture().and_then(|picture| text::read(&picture));
+            on_main(move |mtm| {
+                let (this, document) = state.get(mtm);
+                document.picture.clear_area();
+                this.ivars().busy.set(false);
+                this.text_ready(text);
+            });
+        });
+        true
+    }
+
+    fn text_ready(&self, text: Result<String, String>) {
+        if self.ivars().closed.get() {
+            // Nobody waits for it any more, and the clipboard may have something else by now.
+            return;
+        }
+        let copied = text.and_then(|text| {
+            if !text.is_empty() {
+                export::copy_text(&text)?;
+            }
+            Ok(text)
+        });
+        match copied {
+            Ok(text) => {
+                self.show_toast(
+                    &match text.lines().filter(|line| !line.is_empty()).count() {
+                        0 => "No text found".to_string(),
+                        1 if text.chars().count() <= 40 => format!("Copied “{text}”"),
+                        1 => "Copied 1 line".to_string(),
+                        count => format!("Copied {} lines", look::thousands(count)),
+                    },
+                );
+                self.hide_toast_later();
+            }
+            Err(message) => {
+                self.hide_toast();
+                show_error(self.mtm(), "The text could not be read", &message);
+            }
+        }
+    }
+
+    /// Shows a message at the bottom of the picture, in place of the last one.
+    fn show_toast(&self, text: &str) {
+        let (mtm, place) = (self.mtm(), &self.ivars().place);
+        let label = look::label(mtm, text, 13.0, look::semibold(), &NSColor::whiteColor());
+        let (space, inside) = (place.bounds().size, label.frame().size);
+        let size = CGSize::new(inside.width + 32.0, inside.height + 18.0);
+        let toast = Card::new(mtm, size, &look::color(look::INK, 0.94), size.height / 2.0);
+        toast.add(&label, 16.0, 9.0);
+        // Above the colours.
+        let x = place.frame().origin.x + (space.width - size.width) / 2.0;
+        toast.setFrameOrigin(CGPoint::new(x, 76.0));
+        toast.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewMaxXMargin,
+        );
+        self.hide_toast();
+        if let Some(content) = self.ivars().window.contentView() {
+            content.addSubview(&toast);
+        }
+        self.ivars().toast.replace(Some(toast));
+    }
+
+    fn hide_toast(&self) {
+        if let Some(toast) = self.ivars().toast.take() {
+            toast.removeFromSuperview();
+        }
+    }
+
+    /// Hides the message in a moment, unless there is another one by then.
+    fn hide_toast_later(&self) {
+        let toast = self.ivars().toast.borrow().clone();
+        let state = MainThreadBound::new((self.retain(), toast), self.mtm());
+        later(Duration::from_secs(2), move |mtm| {
+            let (this, toast) = state.get(mtm);
+            let now = this
+                .ivars()
+                .toast
+                .borrow()
+                .as_deref()
+                .map(std::ptr::from_ref);
+            let same = now == toast.as_deref().map(std::ptr::from_ref);
+            if same {
+                this.hide_toast();
+            }
         });
     }
 
