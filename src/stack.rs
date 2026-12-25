@@ -118,12 +118,7 @@ define_class!(
             let step = match event.keyCode() {
                 125 => 1,
                 126 => -1,
-                53 => {
-                    if let Some(window) = self.window() {
-                        window.performClose(None);
-                    }
-                    return;
-                }
+                _ if crate::drawing::choose_tool(self, event) => return,
                 // SAFETY: the method of the superclass, with the same argument.
                 _ => return unsafe { msg_send![super(self), keyDown: event] },
             };

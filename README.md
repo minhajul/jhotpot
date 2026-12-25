@@ -74,7 +74,8 @@ use the up and down arrow keys, to see it, draw on it, copy it or save it. Right
   still visible in the original, so Jhotpot offers to move that to the Trash.
 - **A new capture is “Not saved”** until you save it, and gone when you close the window.
 
-macOS may ask once whether Jhotpot may read the folder, for example the Desktop.
+macOS may ask once whether Jhotpot may read the folder, for example the Desktop. Captures that are only
+in iCloud have an empty card until you open them, because macOS has to download them first.
 
 ## Draw
 

@@ -123,8 +123,8 @@ struct Item {
     document: Option<Rc<Document>>,
     /// The file cannot be read, or is too large to do that just in case.
     passed: bool,
-    /// The state of the file that the picture on the card shows.
-    pictured: Option<SystemTime>,
+    /// The file as it was when the picture on the card was made from it.
+    pictured: Option<Saved>,
 }
 
 impl Item {
@@ -307,7 +307,12 @@ define_class!(
         // Cmd+Delete. Named like the standard action, so that it is for the text while typing.
         #[unsafe(method(deleteToBeginningOfLine:))]
         fn delete(&self, _: Option<&AnyObject>) {
-            if !self.picture().is_some_and(|picture| picture.remove_selection()) {
+            let window = &self.ivars().window;
+            if window.attachedSheet().is_some() {
+                // Meant for the name of the file, not for what is behind the dialog.
+            } else if self.picture().is_some_and(|picture| picture.remove_selection()) {
+                // Next time it is for the capture.
+            } else if !self.is_opening() {
                 self.remove_selected();
             }
         }
@@ -557,16 +562,29 @@ impl Preview {
         }
     }
 
-    /// What happens to the selected capture happens to this. `None` if it is not in view yet.
-    fn ready(&self) -> Option<Rc<Document>> {
-        let selected = self.ivars().stack.selected()?;
-        let current = self.ivars().current.borrow().clone();
-        let ready = current.filter(|document| document.id == selected);
-        if ready.is_none() && self.ivars().reading.borrow().contains(&selected) {
+    /// Whether the selected capture is not in view yet, but will be. Tells the user.
+    fn is_opening(&self) -> bool {
+        let selected = self.ivars().stack.selected();
+        let reading = selected.is_some_and(|id| self.ivars().reading.borrow().contains(&id));
+        if reading {
             let text = ns_string!("One moment, it is still being opened");
             self.ivars().window.setSubtitle(text);
         }
-        ready
+        reading
+    }
+
+    /// The selected capture, to copy or save it. `None` if that is not possible now.
+    fn ready(&self) -> Option<Rc<Document>> {
+        if self.ivars().busy.get() {
+            self.set_status("one moment, the last one is not finished yet");
+            return None;
+        }
+        let id = self.ivars().stack.selected()?;
+        let document = self.with_item(id, |item| item.document.clone()).flatten();
+        if document.is_none() {
+            self.is_opening();
+        }
+        document
     }
 
     fn document(&self, id: usize, modified: Option<SystemTime>, shot: Shot) -> Rc<Document> {
@@ -687,15 +705,16 @@ impl Preview {
             .enumerate()
             .find_map(|(i, item)| {
                 let file = item.file.as_ref()?;
-                let missing = near.contains(&i) && item.pictured != Some(file.modified);
+                let missing = near.contains(&i) && item.pictured.as_ref() != Some(file);
                 missing.then(|| (item.id, file.clone()))
             });
         let Some((id, file)) = missing else { return };
         ivars.loading.set(true);
         let this = MainThreadBound::new(self.retain(), self.mtm());
         run_in_background(move || {
-            let picture = library::thumbnail(&file.path, THUMBNAIL.0, THUMBNAIL.1);
-            // An unreadable file gets an empty card, or it would be tried again and again.
+            let small = || library::thumbnail(&file.path, THUMBNAIL.0, THUMBNAIL.1);
+            let picture = if file.remote { None } else { small() };
+            // Also an unreadable file gets an empty card, or it would be tried again and again.
             let picture = Arc::new(picture.unwrap_or(Frame {
                 width: 1,
                 height: 0,
@@ -704,7 +723,7 @@ impl Preview {
             on_main(move |mtm| {
                 let this = this.get(mtm);
                 this.ivars().loading.set(false);
-                let known = this.with_item(id, |item| item.pictured = Some(file.modified));
+                let known = this.with_item(id, |item| item.pictured = Some(file));
                 if known.is_some() {
                     this.ivars().stack.set_picture(id, picture);
                 }
@@ -740,20 +759,30 @@ impl Preview {
         near.map(|item| item.id).collect()
     }
 
-    /// Lets go of files that were only looked at, except those next to the selected one.
+    /// Lets go of files that were only looked at, except those next to the selected one, and of what
+    /// is not in the file any more because another app has changed it.
     fn let_go(&self) {
         let ivars = self.ivars();
         let near = self.near_selected();
+        let selected = ivars.stack.selected();
         let current = ivars.current.borrow().as_ref().map(|document| document.id);
-        let in_use = |id| Some(id) == ivars.stack.selected() || Some(id) == current;
         let open = |item: &Item| Some((item.document.clone()?, item.file.as_ref()?.modified));
         let open: Vec<_> = ivars.items.borrow().iter().filter_map(open).collect();
-        for (document, modified) in open.into_iter().filter(|(d, _)| !in_use(d.id)) {
-            let as_in_file =
-                document.modified == Some(modified) && document.picture.marks().0.is_empty();
-            let small = document.frame.data.len() <= AHEAD_LIMIT;
-            let keep = near.contains(&document.id) && as_in_file && small;
-            if !keep && !document.has_unsaved_marks() {
+        for (document, modified) in open {
+            let id = Some(document.id);
+            let up_to_date = document.modified.get() == Some(modified);
+            let keep = if id == selected {
+                up_to_date
+            } else if id == current {
+                // Until the selected one is there.
+                true
+            } else {
+                up_to_date
+                    && near.contains(&document.id)
+                    && document.frame.data.len() <= AHEAD_LIMIT
+                    && document.picture.marks().0.is_empty()
+            };
+            if !keep && !document.is_needed() {
                 self.with_item(document.id, |item| item.document.take());
             }
         }
@@ -775,7 +804,9 @@ impl Preview {
             }
             let file = self.with_item(id, |item| {
                 let wanted = item.document.is_none() && !item.passed;
-                item.file.clone().filter(|_| wanted)
+                item.file
+                    .clone()
+                    .filter(|file| wanted && (i == 0 || !file.remote))
             });
             if let Some(file) = file.flatten() {
                 self.read(id, file, if i == 0 { usize::MAX } else { AHEAD_LIMIT });
@@ -797,6 +828,10 @@ impl Preview {
                 if !this.ivars().closed.get() {
                     this.was_read(id, file.modified, shot);
                     this.read_next();
+                    if file.remote {
+                        // It is here now, so its card can have a picture.
+                        this.refresh();
+                    }
                 }
             });
         });
@@ -934,6 +969,11 @@ impl Preview {
         };
         self.update_stack();
         ivars.stack.select(next);
+        let open = |id| self.with_item(id, |item| item.document.is_some());
+        if next.and_then(open) != Some(true) {
+            // What is gone does not stay in view until the next one is read.
+            self.show_document(None);
+        }
         self.show_selected();
         self.files_changed();
     }
@@ -1080,17 +1120,26 @@ impl Preview {
     }
 
     /// A capture is in a PNG file now, with these marks on it.
-    fn was_saved(&self, document: &Document, path: PathBuf, marks: &[Mark]) {
-        library::remember_folder(&path);
+    fn was_saved(&self, document: &Document, path: &Path, version: usize, marks: &[Mark]) {
+        library::remember_folder(path);
+        document.saved.set(version);
+        let file = Saved::new(path);
         let is_hidden = |mark: &Mark| mark.tool == Tool::Hide;
         let hidden: Vec<Mark> = marks.iter().filter(|m| is_hidden(m)).cloned().collect();
+        // The user may have written the same path in another way.
+        let is_same = |original: &PathBuf| {
+            let original = original.canonicalize().ok();
+            original.is_none() || original.as_ref() == file.as_ref().map(|file| &file.path)
+        };
         let original = self
             .file_of(document.id)
-            .filter(|original| *original != path);
+            .filter(|original| !is_same(original));
         let Some(original) = original else {
             // Its first file, or the same one again.
             document.hidden.replace(hidden);
-            let file = Saved::new(path);
+            document
+                .modified
+                .set(file.as_ref().map(|file| file.modified));
             self.with_item(document.id, |item| item.file = file);
             self.update_stack();
             return self.files_changed();
@@ -1123,9 +1172,6 @@ impl Preview {
     }
 
     fn copy(&self) {
-        if self.ivars().busy.get() {
-            return;
-        }
         let Some(document) = self.ready() else { return };
         self.ivars().busy.set(true);
         let export = self.start_export(document);
@@ -1212,11 +1258,7 @@ fn merge(mut old: Vec<Item>, found: Vec<Saved>, mut new_id: impl FnMut() -> usiz
         files.push(item);
     }
     // The others were never saved, or their files are gone. What was drawn on those stays.
-    let drawn = |item: &Item| {
-        item.document
-            .as_ref()
-            .is_some_and(|d| d.has_unsaved_marks())
-    };
+    let drawn = |item: &Item| item.document.as_ref().is_some_and(|d| d.is_needed());
     old.retain(|item| item.file.is_none() || drawn(item));
     old.iter_mut().for_each(|item| item.file = None);
     old.extend(files);
@@ -1246,15 +1288,16 @@ impl Export {
         saved: Option<(PathBuf, Format)>,
     ) {
         let (preview, document) = self.origin.get(mtm);
-        self.work.finish(mtm, result.is_ok());
         let ok = result.is_ok();
         if ok {
             document.exported.set(Some(self.version));
         }
         preview.finished(result);
         if let Some((path, Format::Png)) = saved.filter(|_| ok) {
-            preview.was_saved(document, path, &self.marks);
+            preview.was_saved(document, &path, self.version, &self.marks);
         }
+        // Last, because the app may quit here.
+        self.work.finish(mtm, ok);
     }
 }
 

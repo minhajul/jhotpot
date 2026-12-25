@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::Read;
 use std::os::macos::fs::MetadataExt;
 use std::os::unix::ffi::OsStrExt;
@@ -41,19 +41,29 @@ pub struct Saved {
     pub time: SystemTime,
     /// Changes when something else is written to the file.
     pub modified: SystemTime,
+    /// Only in iCloud. Reading it makes macOS download it.
+    pub remote: bool,
 }
 
 impl Saved {
-    pub fn new(path: PathBuf) -> Option<Self> {
-        let data = std::fs::metadata(&path).ok()?;
+    pub fn new(path: &Path) -> Option<Self> {
+        // There are several ways to write the path of a file, but only one that it has.
+        let path = path.canonicalize().ok()?;
+        let data = path.metadata().ok()?;
         let modified = data.modified().ok()?;
         let time = data.created().unwrap_or(modified);
         data.is_file().then_some(Self {
             path,
             time,
             modified,
+            remote: is_remote(&data),
         })
     }
+}
+
+fn is_remote(data: &Metadata) -> bool {
+    const SF_DATALESS: u32 = 0x4000_0000;
+    data.st_flags() & SF_DATALESS != 0
 }
 
 /// Looks for saved captures, newest first: in the folders that were saved to, and with Spotlight in
@@ -80,7 +90,12 @@ pub fn find(folders: &[PathBuf]) -> Vec<Saved> {
     let in_folders = entries
         .map(|entry| entry.path())
         .filter(|path| is_ours(path));
-    newest_first(found.chain(in_folders).filter_map(Saved::new).collect())
+    newest_first(
+        found
+            .chain(in_folders)
+            .filter_map(|path| Saved::new(&path))
+            .collect(),
+    )
 }
 
 /// Folders that captures were saved to, with the one from the settings.
@@ -127,12 +142,10 @@ fn is_ours(path: &Path) -> bool {
 /// Whether the mark is in the file. Remembers the answer until the file changes, because folders can
 /// be full of other pictures.
 fn has_mark(path: &Path) -> Option<bool> {
-    /// The file is in iCloud only. Reading it would download it.
-    const SF_DATALESS: u32 = 0x4000_0000;
     static KNOWN: Mutex<BTreeMap<PathBuf, (SystemTime, bool)>> = Mutex::new(BTreeMap::new());
     let data = path.metadata().ok()?;
     let modified = data.modified().ok()?;
-    if !data.is_file() || data.st_flags() & SF_DATALESS != 0 {
+    if !data.is_file() || is_remote(&data) {
         return None;
     }
     let known = KNOWN.lock().ok()?.get(path).copied();
@@ -256,7 +269,7 @@ mod tests {
     fn directory(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!("jhotpot-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
-        path
+        path.canonicalize().unwrap()
     }
 
     /// Dark at the top, light below.
@@ -307,7 +320,10 @@ mod tests {
         for other in ["Screenshot 2026-12-25.png", "Jhotpot 2026.pdf", "notes.txt"] {
             std::fs::write(folder.join(other), "").unwrap();
         }
-        let found = find(std::slice::from_ref(&folder));
+        // Another way to get to the same files.
+        let link = folder.join("link");
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+        let found = find(&[folder.clone(), link]);
         let here: Vec<_> = found
             .iter()
             .filter(|s| s.path.starts_with(&folder))
@@ -323,6 +339,7 @@ mod tests {
             path: name.into(),
             time: SystemTime::UNIX_EPOCH + Duration::from_secs(seconds),
             modified: SystemTime::UNIX_EPOCH,
+            remote: false,
         };
         let all = newest_first(vec![at("a", 1), at("c", 3), at("b", 2), at("a", 1)]);
         assert_eq!(all, [at("c", 3), at("b", 2), at("a", 1)]);

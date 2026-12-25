@@ -22,7 +22,7 @@ pub struct Document {
     /// Of its card in the stack.
     pub id: usize,
     /// When the file it was read from had been changed last. `None` for a new capture.
-    pub modified: Option<SystemTime>,
+    pub modified: Cell<Option<SystemTime>>,
     pub frame: Arc<Frame>,
     pub scale: f64,
     pub picture: Retained<PictureView>,
@@ -31,9 +31,11 @@ pub struct Document {
     /// Size of the picture, for the subtitle.
     pub size: String,
     pub remark: &'static str,
-    /// Version of the drawing that was copied or saved last, or that is in the file: none, which
-    /// is version 0. `None` if there is only this one here.
+    /// Version of the drawing that was copied or saved last. A file starts with version 0, which is
+    /// no drawing. `None` if there is only this one here.
     pub exported: Cell<Option<usize>>,
+    /// Version of the drawing that is in a file. A copy on the clipboard is soon gone.
+    pub saved: Cell<usize>,
     /// What is hidden in the file itself, so that nobody can see it there.
     pub hidden: RefCell<Vec<Mark>>,
 }
@@ -86,7 +88,7 @@ impl Document {
         let (width, height) = (look::thousands(frame.width), look::thousands(frame.height));
         Rc::new(Self {
             id,
-            modified,
+            modified: Cell::new(modified),
             size: format!("{width} × {height} px"),
             frame,
             scale,
@@ -94,6 +96,7 @@ impl Document {
             view,
             remark: remark.unwrap_or_default(),
             exported: Cell::new(modified.map(|_| 0)),
+            saved: Cell::new(0),
             hidden: RefCell::default(),
         })
     }
@@ -102,6 +105,11 @@ impl Document {
     pub fn has_unsaved_marks(&self) -> bool {
         self.picture
             .has_unsaved_marks(self.exported.get().unwrap_or(0))
+    }
+
+    /// Whether the drawing would be gone without this. Ends typing as well.
+    pub fn is_needed(&self) -> bool {
+        self.picture.has_unsaved_marks(self.saved.get())
     }
 }
 
