@@ -160,7 +160,7 @@ impl Mark {
             Tool::Pen => false,
             Tool::Text => self.text.trim().is_empty(),
             Tool::Arrow => size.width.hypot(size.height) < 4.0,
-            Tool::Rectangle | Tool::Hide => size.width < 3.0 || size.height < 3.0,
+            Tool::Rectangle | Tool::Hide => is_tiny(size),
         }
     }
 
@@ -238,6 +238,11 @@ impl Mark {
             }
         }
     }
+}
+
+/// Too small to have been meant.
+pub fn is_tiny(size: CGSize) -> bool {
+    size.width < 3.0 || size.height < 3.0
 }
 
 /// The rectangle with two points as opposite corners.

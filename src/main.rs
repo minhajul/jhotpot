@@ -24,6 +24,7 @@ mod sheet;
 mod stack;
 mod stitch;
 mod target;
+mod text;
 mod threads;
 mod thumbnail;
 mod viewer;
@@ -269,6 +270,7 @@ fn edit_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
         ("Redo", sel!(redoMark:), "Z"),
         ("Cut", sel!(cut:), "x"),
         ("Copy", sel!(copy:), "c"),
+        ("Copy Text", sel!(copyText:), "C"),
         ("Paste", sel!(paste:), "v"),
         ("Select All", sel!(selectAll:), "a"),
         ("Save", sel!(savePng:), "s"),

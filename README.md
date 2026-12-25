@@ -12,6 +12,7 @@ and selections too.
   you.
 - **Draw on it and crop it.** Arrows, boxes, pen, text, and a black box that really removes what it
   covers.
+- **Copy the text.** Drag over it in a picture, and paste it as text.
 - **All your captures in one window.** Go through what you saved, and draw on it later. They stay
   ordinary files in your own folders.
 - **Small and private.** About 0.7 MB, practically no CPU when idle, and it never uses the network.
@@ -59,6 +60,7 @@ what you have. If Jhotpot cannot find the part that scrolls, it asks you to drag
 | Action      | Shortcut           |                                                         |
 | ----------- | ------------------ | ------------------------------------------------------- |
 | Copy        | Cmd+C              | Puts the picture on the clipboard                       |
+| Copy text   | Shift+Cmd+C        | Puts all the text in the picture on the clipboard       |
 | Save as PNG | Cmd+S              | Saves it at full resolution                             |
 | Save as PDF |                    | Splits it into pages, between lines of text if possible |
 | Undo, redo  | Cmd+Z, Shift+Cmd+Z | For everything you draw                                 |
@@ -98,6 +100,7 @@ in iCloud have an empty card until you open them, because macOS has to download 
 | T   | Text      | Return finishes it, Esc drops it                        |
 | H   | Hide      | A black box; the pixels under it are not in the file    |
 | C   | Crop      | Drag an edge or a new area; Return when done            |
+| X   | Copy text | Drag over the text you want                             |
 | V   | Select    | To change what you drew                                 |
 
 To change something, press V and click it, or hold Cmd while you click. Then you can:
@@ -112,6 +115,10 @@ To change something, press V and click it, or hold Cmd while you click. Then you
 Crop again to change it, or press Delete to go back to the whole picture.
 
 The drawing becomes part of the picture when you copy or save it.
+
+**When you copy text,** macOS reads it on your Mac. The very first time, that can take a minute or two.
+It knows about 30 languages, but not all: Bangla is one of those that are missing. What you have covered
+with a black box is not copied. A simple table keeps its rows, so you can paste it into a spreadsheet.
 
 ## Settings
 

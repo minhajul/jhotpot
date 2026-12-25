@@ -287,7 +287,7 @@ pub fn bitmap_context(
     height: usize,
 ) -> Option<CFRetained<CGContext>> {
     assert_eq!(data.len(), width * height * 4);
-    // SAFETY: `data` holds `height` rows of `width * 4` bytes, as just checked. Both callers drop
+    // SAFETY: `data` holds `height` rows of `width * 4` bytes, as just checked. All callers drop
     // the context before they use `data` again.
     unsafe {
         CGBitmapContextCreate(

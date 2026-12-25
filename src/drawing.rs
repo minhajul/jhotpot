@@ -22,7 +22,7 @@ use crate::capture::{PixelRect, to_image};
 use crate::crop::{self, Grab};
 use crate::hotkeys::DELETE_KEYS;
 use crate::look::{self, color};
-use crate::marks::{Before, Drawing, Mark, Style, Tool, Version, constrain};
+use crate::marks::{Before, Drawing, Mark, Style, Tool, Version, between, constrain, is_tiny};
 use crate::stitch::Frame;
 
 /// Draws a whole picture into a view with its origin at the top left.
@@ -62,10 +62,12 @@ pub enum Mode {
     Select,
     Draw(Tool),
     Crop,
+    /// Marking an area whose text is copied.
+    Read,
 }
 
 /// The tools in the order of the toolbar: key, symbol and name. The first one puts the others away.
-pub const TOOLS: [(char, &str, &str, Mode); 7] = [
+pub const TOOLS: [(char, &str, &str, Mode); 8] = [
     ('v', "cursorarrow", "Select and move", Mode::Select),
     ('a', "arrow.up.right", "Arrow", Mode::Draw(Tool::Arrow)),
     ('r', "rectangle", "Rectangle", Mode::Draw(Tool::Rectangle)),
@@ -73,6 +75,7 @@ pub const TOOLS: [(char, &str, &str, Mode); 7] = [
     ('t', "textformat", "Text", Mode::Draw(Tool::Text)),
     ('h', "rectangle.fill", "Hide", Mode::Draw(Tool::Hide)),
     ('c', "crop", "Crop", Mode::Crop),
+    ('x', "text.viewfinder", "Copy text", Mode::Read),
 ];
 
 /// How near to an edge of the crop it can be taken, in points on screen.
@@ -87,6 +90,8 @@ enum Drag {
         now: CGRect,
     },
     New(Mark),
+    /// From here to the end of `area`.
+    Read(CGPoint),
     /// Moves the selected mark, or one of its handles.
     Change {
         handle: Option<usize>,
@@ -112,6 +117,8 @@ pub struct PictureIvars {
     style: Cell<Style>,
     drawing: RefCell<Drawing>,
     drag: RefCell<Option<Drag>>,
+    /// Its text is being read, or will be.
+    area: Cell<Option<CGRect>>,
     typing: RefCell<Option<Typing>>,
 }
 
@@ -141,7 +148,8 @@ define_class!(
     #[ivars = PictureIvars]
     #[name = "JhotpotPictureView"]
     /// Shows a picture and lets the user draw on it. Tells the delegate of its window with
-    /// `drawingChanged:` when the marks or the selection changed.
+    /// `drawingChanged:` when the marks or the selection changed, and with `readArea:` when the text
+    /// of `area` should be copied.
     pub struct PictureView;
 
     unsafe impl NSObjectProtocol for PictureView {}
@@ -194,6 +202,9 @@ define_class!(
                 mark.paint();
             }
             self.paint_crop();
+            if let Some(area) = ivars.area.get() {
+                look::paint_sheet(area, look::BLUE);
+            }
             if edited.is_none() && let Some(mark) = drawing.selected_mark() {
                 self.paint_selection(mark);
             }
@@ -204,7 +215,7 @@ define_class!(
             let visible = self.visibleRect();
             let cursor = match self.ivars().mode.get() {
                 Mode::Draw(Tool::Text) => NSCursor::IBeamCursor(),
-                Mode::Draw(_) => NSCursor::crosshairCursor(),
+                Mode::Draw(_) | Mode::Read => NSCursor::crosshairCursor(),
                 Mode::Crop => {
                     let (area, reach) = (self.crop_area(), EDGE * self.screen_point());
                     let (min, size) = (area.min(), area.size);
@@ -265,6 +276,13 @@ define_class!(
             let tool = match mode {
                 Mode::Select => None,
                 Mode::Draw(tool) => Some(tool),
+                Mode::Read => {
+                    // Not while the last one is still being read.
+                    if ivars.area.get().is_none() {
+                        ivars.drag.replace(Some(Drag::Read(p)));
+                    }
+                    return;
+                }
                 Mode::Crop => {
                     let before = self.crop_area();
                     let reach = EDGE * self.screen_point();
@@ -323,6 +341,12 @@ define_class!(
                     let old = std::mem::replace(now, crop::drag(*before, *grab, p, shift));
                     crop::moved(old, *now, 12.0 * self.screen_point())
                 }
+                Some(Drag::Read(start)) => {
+                    let area = between(*start, p);
+                    let old = ivars.area.replace(Some(area));
+                    let old = old.unwrap_or(CGRect::new(*start, CGSize::ZERO));
+                    crop::moved(old, area, 2.0)
+                }
                 Some(Drag::New(mark)) => {
                     let before = mark.bounds();
                     let start = mark.origin();
@@ -355,11 +379,17 @@ define_class!(
             let drag = self.ivars().drag.take();
             match drag {
                 Some(Drag::Crop { now, .. }) => {
-                    // Too small to have been meant.
-                    if now.size.width >= 3.0 && now.size.height >= 3.0 {
+                    if !is_tiny(now.size) {
                         self.set_crop(now);
                     }
                     self.changed();
+                }
+                Some(Drag::Read(_)) => {
+                    if self.ivars().area.get().is_none_or(|area| is_tiny(area.size)) {
+                        return self.clear_area();
+                    }
+                    // SAFETY: the action takes an optional object.
+                    unsafe { self.tryToPerform_with(sel!(readArea:), None) };
                 }
                 Some(Drag::New(mark)) => {
                     self.setNeedsDisplayInRect(self.selection_bounds(&mark));
@@ -393,6 +423,7 @@ impl PictureView {
             style: Cell::new(style),
             drawing: RefCell::default(),
             drag: RefCell::default(),
+            area: Cell::default(),
             typing: RefCell::default(),
         });
         // SAFETY: the designated initializer of NSView.
@@ -466,6 +497,18 @@ impl PictureView {
         let all = (crop.width, crop.height) == (frame.width, frame.height);
         let mut drawing = self.ivars().drawing.borrow_mut();
         drawing.set_crop((!all).then_some(crop));
+    }
+
+    /// The area the user has marked to copy its text.
+    pub fn area(&self) -> Option<PixelRect> {
+        let PictureIvars { frame, scale, .. } = self.ivars();
+        let area = self.ivars().area.get()?;
+        Some(PixelRect::nearest(area, *scale, frame.width, frame.height))
+    }
+
+    pub fn clear_area(&self) {
+        self.ivars().area.set(None);
+        self.setNeedsDisplay(true);
     }
 
     /// Makes everything darker that is not kept, and shows the edges while they can be moved.
@@ -619,6 +662,10 @@ impl PictureView {
         self.ivars().mode.get() != Mode::Select
     }
 
+    pub fn is_reading(&self) -> bool {
+        self.ivars().mode.get() == Mode::Read
+    }
+
     pub fn is_cropping(&self) -> bool {
         self.ivars().mode.get() == Mode::Crop
     }
@@ -650,7 +697,7 @@ impl PictureView {
         match selected {
             Some(mark) => (mark.tool != Tool::Hide).then_some(mark.style),
             None => match ivars.mode.get() {
-                Mode::Select | Mode::Crop | Mode::Draw(Tool::Hide) => None,
+                Mode::Select | Mode::Crop | Mode::Read | Mode::Draw(Tool::Hide) => None,
                 Mode::Draw(_) => Some(ivars.style.get()),
             },
         }

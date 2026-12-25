@@ -251,8 +251,11 @@ impl StackView {
             .iter()
             .any(|e| e.id == id && e.saved.is_some());
         let menu = NSMenu::new(self.mtm());
-        let mut items: Vec<(&str, Sel)> =
-            vec![("Copy", sel!(copy:)), ("Save as PNG…", sel!(savePng:))];
+        let mut items: Vec<(&str, Sel)> = vec![
+            ("Copy", sel!(copy:)),
+            ("Copy Text", sel!(copyText:)),
+            ("Save as PNG…", sel!(savePng:)),
+        ];
         if saved {
             items.push(("Show in Finder", sel!(showInFinder:)));
             items.push(("Move to Trash", sel!(removeCapture:)));
