@@ -246,6 +246,10 @@ pub fn find_web_page(window: &Window) -> Option<CGRect> {
     find_areas(window)?.web
 }
 
+/// Chromium waits for two seconds before it starts to describe its pages, and needs some time to
+/// do so on large ones.
+const PAGE_WAIT: Duration = Duration::from_secs(6);
+
 fn find_areas(window: &Window) -> Option<Areas> {
     // SAFETY: creating the elements has no preconditions. The timeout applies to all elements
     // when set on the system-wide one, so a hanging app cannot block us for long.
@@ -267,27 +271,37 @@ fn find_areas(window: &Window) -> Option<Areas> {
             })
             .or_else(|| attribute::<AXUIElement>(&app, "AXFocusedWindow"))
     };
+    // Chromium gets its toolbar ready for assistive apps when one asks for this.
+    let _ = attribute::<CFString>(&app, "AXRole");
     let mut found = search(&*find_window()?, window.bounds);
-    if found.web.is_none() {
-        // Chromium only describes its pages when asked. Electron apps have their own switch.
-        // Browsers react to the one for assistive apps, which is turned off again afterwards
-        // because it slows them down.
-        let browser = is_one_of(window, &CHROMIUM_BROWSERS)
-            && set_flag(&app, "AXEnhancedUserInterface", true);
-        if browser || set_flag(&app, "AXManualAccessibility", true) {
-            for _ in 0..6 {
-                sleep(Duration::from_millis(250));
-                if let Some(ax_window) = find_window() {
-                    found = search(&ax_window, window.bounds);
-                }
-                if found.web.is_some() {
-                    break;
-                }
-            }
-        }
-        if browser {
-            set_flag(&app, "AXEnhancedUserInterface", false);
+    if found.web.is_some() {
+        return Some(found);
+    }
+    // Chromium only describes its pages when asked. Browsers have a switch for assistive apps, and
+    // may report an error although it worked. Electron apps have their own switch.
+    let switch = if is_one_of(window, &CHROMIUM_BROWSERS) {
+        set_flag(&app, "AXEnhancedUserInterface", true);
+        "AXEnhancedUserInterface"
+    } else if set_flag(&app, "AXManualAccessibility", true) {
+        "AXManualAccessibility"
+    } else {
+        return Some(found);
+    };
+    let deadline = Instant::now() + PAGE_WAIT;
+    while found.web.is_none() && Instant::now() < deadline {
+        sleep(Duration::from_millis(250));
+        if let Some(ax_window) = find_window() {
+            found = search(&ax_window, window.bounds);
         }
     }
+    // It makes the browser slower, so do not leave it on. But do for a minute, because the next
+    // capture is quick then.
+    let pid = window.pid;
+    std::thread::spawn(move || {
+        sleep(Duration::from_secs(60));
+        // SAFETY: no preconditions. If the app has quit, nothing happens.
+        let app = unsafe { AXUIElement::new_application(pid) };
+        set_flag(&app, switch, false);
+    });
     Some(found)
 }

@@ -25,6 +25,16 @@ impl Frame {
         &self.data[y * stride..(y + 1) * stride]
     }
 
+    /// The part from column `x` and row `y` on. It has to be inside the frame.
+    pub fn crop(&self, x: usize, y: usize, width: usize, height: usize) -> Self {
+        let rows = (y..y + height).flat_map(|y| &self.row(y)[x * 4..(x + width) * 4]);
+        Self {
+            width,
+            height,
+            data: rows.copied().collect(),
+        }
+    }
+
     /// Width without the strip on the right that may show a scrollbar.
     pub fn usable_width(&self, scrollbar: usize) -> usize {
         self.width - scrollbar.min(self.width / 8)

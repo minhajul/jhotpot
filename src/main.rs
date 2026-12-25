@@ -323,6 +323,8 @@ fn active_window(mtm: MainThreadMarker) -> Option<Window> {
     window
 }
 
+const NO_PAGE: &str = "The browser did not say where the web page is, so this is the whole window.";
+
 fn capture_visible(mtm: MainThreadMarker) {
     let Some(window) = active_window(mtm) else {
         return;
@@ -332,16 +334,21 @@ fn capture_visible(mtm: MainThreadMarker) {
         return;
     }
     app(|a| a.capture = Some(Capture::default()));
+    show_busy(mtm);
     run_in_background(move || {
         let result = Camera::window(window.id).and_then(|camera| {
-            if !only_page {
-                return camera.shot(None);
-            }
-            let crop = target::find_web_page(&window)
-                .and_then(|area| page::crop_for(&camera, &window, area).ok());
-            let mut shot = camera.shot(crop)?;
-            if crop.is_none() {
-                shot.note = Some("The page was not found, so this is the whole window.".into());
+            // First the picture, because finding the page can take a few seconds.
+            let mut shot = camera.shot()?;
+            if only_page {
+                let page = target::find_web_page(&window)
+                    .and_then(|area| page::crop_for(&camera, &window, area).ok());
+                match page {
+                    Some(p) => {
+                        let cropped = shot.frame.crop(p.x, p.y, p.width, p.height);
+                        shot.frame = Arc::new(cropped);
+                    }
+                    None => shot.note = Some(NO_PAGE.into()),
+                }
             }
             Ok(shot)
         });
@@ -359,7 +366,7 @@ fn capture_selection(mtm: MainThreadMarker) {
         run_in_background(move || {
             // The overlay is excluded anyway; this lets the screen redraw without it.
             thread::sleep(Duration::from_millis(50));
-            let result = Camera::display(display, local).and_then(|camera| camera.shot(None));
+            let result = Camera::display(display, local).and_then(|camera| camera.shot());
             on_main(move |mtm| finish(mtm, result.map(Some)));
         });
     });
@@ -370,6 +377,7 @@ fn capture_page(mtm: MainThreadMarker) {
         return;
     };
     begin();
+    show_busy(mtm);
     run_in_background(move || {
         let area = target::find_scroll_area(&window);
         on_main(move |mtm| match area {
@@ -456,6 +464,7 @@ fn finish(mtm: MainThreadMarker, result: Result<Option<Shot>, CaptureError>) {
         window.orderFrontRegardless();
     }
     drop(capture);
+    set_icon(mtm, &look::menu_bar_icon());
     settings::keep_watching();
     match result {
         Ok(Some(shot)) => deliver(mtm, shot),
@@ -495,6 +504,11 @@ fn deliver(mtm: MainThreadMarker, mut shot: Shot) {
             }
         });
     });
+}
+
+/// Shows in the menu bar that a capture goes on, for when nothing else does yet. `finish` ends it.
+fn show_busy(mtm: MainThreadMarker) {
+    set_icon(mtm, &look::symbol("hourglass", "Working"));
 }
 
 /// Shows a check mark in the menu bar for a moment, when nothing else tells that it worked.

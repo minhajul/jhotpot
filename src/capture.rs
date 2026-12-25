@@ -235,9 +235,9 @@ impl Camera {
         })
     }
 
-    pub fn shot(&self, crop: Option<PixelRect>) -> Result<Shot, CaptureError> {
+    pub fn shot(&self) -> Result<Shot, CaptureError> {
         Ok(Shot {
-            frame: Arc::new(self.take(crop)?),
+            frame: Arc::new(self.take(None)?),
             scale: self.scale,
             note: None,
             map: None,

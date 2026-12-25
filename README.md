@@ -126,6 +126,8 @@ SIGN_IDENTITY="Name of your certificate" ./build.sh
 
 ## Limitations
 
+- Chrome and similar browsers take a few seconds to say where the page is, the first time in a while.
+  The menu bar icon is an hourglass until then.
 - Pages that never hold still, with video or animation, can end early. The preview tells you.
 - A sidebar that stays in place while the page scrolls is repeated or cut.
 - In long blank or repeating parts, the height is an estimate. In rare cases, identical rows can be

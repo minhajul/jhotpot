@@ -192,6 +192,19 @@ fn check(scene: &Scene, page: &Frame, hint: usize, actual: impl Fn(usize) -> usi
 }
 
 #[test]
+fn crop_keeps_the_right_pixels() {
+    let mut frame = blank(10);
+    fill(&mut frame, 3, 2, 2, 1, [1, 2, 3]);
+    let part = frame.crop(3, 2, 4, 5);
+    assert_eq!((part.width, part.height, part.data.len()), (4, 5, 80));
+    assert_eq!(
+        part.row(0)[..12],
+        [1, 2, 3, 255, 1, 2, 3, 255, 255, 255, 255, 255]
+    );
+    assert!(part.data[16..].iter().all(|&v| v == 255));
+}
+
+#[test]
 fn normal_scroll() {
     for seed in 1..20 {
         check(&Scene::default(), &page(2800, seed), 280, |_| 280);
