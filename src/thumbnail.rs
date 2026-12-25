@@ -56,6 +56,14 @@ impl Thumbnail {
     }
 }
 
+/// A small version of the upper `rows` of a picture that is complete.
+pub fn small(picture: &Frame, max_width: usize, rows: usize) -> Frame {
+    let mut small = Thumbnail::new(picture.width, max_width);
+    let rows = rows.min(picture.height);
+    small.update(&picture.data[..rows * picture.width * 4], 0);
+    small.frame()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

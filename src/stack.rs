@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -10,11 +11,14 @@ use objc2::runtime::{NSObjectProtocol, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAnimatablePropertyContainer, NSAnimationContext, NSColor, NSCompositingOperation, NSEvent,
-    NSGraphicsContext, NSMenu, NSMenuItem, NSRectFillUsingOperation, NSScrollView, NSView,
+    NSGraphicsContext, NSMenu, NSRectFillUsingOperation, NSScrollView, NSView,
+    NSViewBoundsDidChangeNotification, NSViewFrameDidChangeNotification,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGRectContainsPoint, CGRectInset, CGRectIntersectsRect};
-use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle, NSString, ns_string};
+use objc2_foundation::{
+    NSDate, NSDateFormatter, NSDateFormatterStyle, NSNotification, NSNotificationCenter,
+};
 
 use crate::drawing::draw_frame;
 use crate::look;
@@ -37,11 +41,11 @@ pub struct Entry {
     pub saved: Option<SystemTime>,
 }
 
-#[derive(Default)]
 pub struct StackIvars {
     entries: RefCell<Vec<Entry>>,
     selected: Cell<Option<usize>>,
     pictures: RefCell<HashMap<usize, Arc<Frame>>>,
+    dates: Retained<NSDateFormatter>,
 }
 
 define_class!(
@@ -50,7 +54,8 @@ define_class!(
     #[thread_kind = MainThreadOnly]
     #[ivars = StackIvars]
     #[name = "JhotpotStackView"]
-    /// Tells the delegate of its window with `captureChosen:` when the user chose another card.
+    /// Tells the delegate of its window with `captureChosen:` when the user chose another card, and
+    /// with `stackScrolled:` when other cards came into view.
     pub struct StackView;
 
     unsafe impl NSObjectProtocol for StackView {}
@@ -80,7 +85,8 @@ define_class!(
                     // The top of a page says most about it, so it starts below the card above.
                     let covered = i > 0 && !selected(entry);
                     let covered = if covered { CARD.height - STEP } else { 0.0 };
-                    paint_card(card(i), entry, picture.as_ref(), covered, selected(entry));
+                    let text = entry.saved.map_or("Not saved".into(), |time| self.when(time));
+                    paint_card(card(i), &text, picture.as_ref(), covered, selected(entry));
                 }
             };
             // From the bottom of the stack to the top, with the selected card in front.
@@ -99,6 +105,12 @@ define_class!(
         #[unsafe(method_id(menuForEvent:))]
         fn menu(&self, event: &NSEvent) -> Option<Retained<NSMenu>> {
             self.context_menu(event)
+        }
+
+        #[unsafe(method(scrolled:))]
+        fn scrolled(&self, _: &NSNotification) {
+            // SAFETY: the action takes an optional object.
+            unsafe { self.tryToPerform_with(sel!(stackScrolled:), None) };
         }
 
         #[unsafe(method(keyDown:))]
@@ -136,7 +148,7 @@ fn card(index: usize) -> CGRect {
 
 fn paint_card(
     rect: CGRect,
-    entry: &Entry,
+    text: &str,
     picture: Option<&Arc<Frame>>,
     covered: f64,
     selected: bool,
@@ -166,29 +178,32 @@ fn paint_card(
         edge.stroke();
     }
     // Low on the card, but where neither the one above nor a selected one below covers it.
-    let text = entry.saved.map_or("Not saved".into(), when);
-    look::draw_pill(&text, CGPoint::new(rect.mid().x, rect.max().y - 28.0));
-}
-
-/// Such as `Today at 11:47`, the way the user's Mac writes it.
-fn when(time: SystemTime) -> String {
-    let seconds = time
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64());
-    let formatter = NSDateFormatter::new();
-    formatter.setDateStyle(NSDateFormatterStyle::ShortStyle);
-    formatter.setTimeStyle(NSDateFormatterStyle::ShortStyle);
-    formatter.setDoesRelativeDateFormatting(true);
-    let date = NSDate::dateWithTimeIntervalSince1970(seconds);
-    formatter.stringFromDate(&date).to_string()
+    look::draw_pill(text, CGPoint::new(rect.mid().x, rect.max().y - 28.0));
 }
 
 impl StackView {
     pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(StackIvars::default());
+        let dates = NSDateFormatter::new();
+        dates.setDateStyle(NSDateFormatterStyle::ShortStyle);
+        dates.setTimeStyle(NSDateFormatterStyle::ShortStyle);
+        dates.setDoesRelativeDateFormatting(true);
+        let this = Self::alloc(mtm).set_ivars(StackIvars {
+            entries: RefCell::default(),
+            selected: Cell::default(),
+            pictures: RefCell::default(),
+            dates,
+        });
         let frame = CGRect::new(CGPoint::ZERO, CGSize::new(STACK_WIDTH, 10.0));
         // SAFETY: the designated initializer of NSView.
         unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+
+    /// Such as `Today at 11:47`, the way the user's Mac writes it.
+    fn when(&self, time: SystemTime) -> String {
+        let seconds = time.duration_since(SystemTime::UNIX_EPOCH);
+        let seconds = seconds.map_or(0.0, |time| time.as_secs_f64());
+        let date = NSDate::dateWithTimeIntervalSince1970(seconds);
+        self.ivars().dates.stringFromDate(&date).to_string()
     }
 
     fn entry_at(&self, event: &NSEvent) -> Option<usize> {
@@ -226,17 +241,8 @@ impl StackView {
             items.push(("Discard", sel!(removeCapture:)));
         }
         for (title, action) in items {
-            // SAFETY: the delegate of the window implements the actions; they get there along
-            // the responder chain.
-            let item = unsafe {
-                NSMenuItem::initWithTitle_action_keyEquivalent(
-                    NSMenuItem::alloc(self.mtm()),
-                    &NSString::from_str(title),
-                    Some(action),
-                    ns_string!(""),
-                )
-            };
-            menu.addItem(&item);
+            // The delegate of the window gets these along the responder chain.
+            menu.addItem(&crate::menu_item(self.mtm(), title, action, ""));
         }
         Some(menu)
     }
@@ -256,17 +262,33 @@ impl StackView {
 
     /// Selects a card without telling anyone, and scrolls to it.
     pub fn select(&self, id: Option<usize>) {
-        self.ivars().selected.set(id);
-        let index = self
-            .ivars()
+        let old = self.ivars().selected.replace(id);
+        if let Some(index) = id.and_then(|id| self.index(id)) {
+            self.glide_to(CGRectInset(card(index), 0.0, -MARGIN));
+        }
+        old.into_iter().chain(id).for_each(|id| self.redraw(id));
+    }
+
+    fn index(&self, id: usize) -> Option<usize> {
+        self.ivars()
             .entries
             .borrow()
             .iter()
-            .position(|e| Some(e.id) == id);
-        if let Some(index) = index {
-            self.glide_to(CGRectInset(card(index), 0.0, -MARGIN));
+            .position(|e| e.id == id)
+    }
+
+    fn redraw(&self, id: usize) {
+        if let Some(index) = self.index(id) {
+            self.setNeedsDisplayInRect(CGRectInset(card(index), -4.0, -4.0));
         }
-        self.setNeedsDisplay(true);
+    }
+
+    /// The cards in view, counted from the top, with as many again above and below.
+    pub fn near_view(&self) -> Range<usize> {
+        let view = self.enclosingScrollView().map(|s| s.documentVisibleRect());
+        let view = view.unwrap_or(self.bounds());
+        let card = |y: f64| (y / STEP).max(0.0) as usize;
+        card(view.min().y - view.size.height)..card(view.max().y + view.size.height) + 1
     }
 
     /// Scrolls just far enough to show `rect`, without a jump.
@@ -293,6 +315,9 @@ impl StackView {
 
     pub fn set_entries(&self, entries: Vec<Entry>) {
         let ivars = self.ivars();
+        if *ivars.entries.borrow() == entries {
+            return;
+        }
         ivars
             .pictures
             .borrow_mut()
@@ -309,16 +334,7 @@ impl StackView {
 
     pub fn set_picture(&self, id: usize, picture: Arc<Frame>) {
         self.ivars().pictures.borrow_mut().insert(id, picture);
-        self.setNeedsDisplay(true);
-    }
-
-    /// For a file that has changed.
-    pub fn forget_picture(&self, id: usize) {
-        self.ivars().pictures.borrow_mut().remove(&id);
-    }
-
-    pub fn has_picture(&self, id: usize) -> bool {
-        self.ivars().pictures.borrow().contains_key(&id)
+        self.redraw(id);
     }
 
     /// Its place in the window: at the left, over the full height.
@@ -330,6 +346,24 @@ impl StackView {
         scroll.setAutohidesScrollers(true);
         scroll.setBackgroundColor(&NSColor::windowBackgroundColor());
         scroll.setDocumentView(Some(self));
+        let clip = scroll.contentView();
+        clip.setPostsBoundsChangedNotifications(true);
+        clip.setPostsFrameChangedNotifications(true);
+        // SAFETY: the view implements `scrolled:`. The center does not keep a strong reference
+        // and forgets the view when it is gone.
+        unsafe {
+            for name in [
+                NSViewBoundsDidChangeNotification,
+                NSViewFrameDidChangeNotification,
+            ] {
+                NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                    self,
+                    sel!(scrolled:),
+                    Some(name),
+                    Some(&clip),
+                );
+            }
+        }
         scroll
     }
 }

@@ -1,12 +1,15 @@
 //! Finds the captures that were saved on this Mac. Jhotpot keeps no list or copies of its own: the
 //! files are all there is.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
+use std::os::macos::fs::MetadataExt;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use objc2_core_foundation::{
@@ -14,13 +17,16 @@ use objc2_core_foundation::{
 };
 use objc2_foundation::{NSFileManager, NSString, NSURL, NSUserDefaults};
 use objc2_image_io::{
-    CGImageSource, kCGImagePropertyDPIWidth, kCGImageSourceCreateThumbnailFromImageAlways,
+    CGImageSource, kCGImagePropertyDPIWidth, kCGImagePropertyPixelHeight,
+    kCGImagePropertyPixelWidth, kCGImageSourceCreateThumbnailFromImageAlways,
     kCGImageSourceThumbnailMaxPixelSize,
 };
 
 use crate::capture::{Shot, to_frame};
+use crate::page::THUMBNAIL_WIDTH;
 use crate::stitch::Frame;
-use crate::thumbnail::Thumbnail;
+use crate::target;
+use crate::thumbnail::small;
 
 /// How files say who made them, in the PNG itself. Spotlight knows it as their creator.
 pub const CREATOR: &str = "Jhotpot";
@@ -33,13 +39,20 @@ const LIMIT: usize = 500;
 pub struct Saved {
     pub path: PathBuf,
     pub time: SystemTime,
+    /// Changes when something else is written to the file.
+    pub modified: SystemTime,
 }
 
 impl Saved {
     pub fn new(path: PathBuf) -> Option<Self> {
         let data = std::fs::metadata(&path).ok()?;
-        let time = data.created().or(data.modified()).ok()?;
-        data.is_file().then_some(Self { path, time })
+        let modified = data.modified().ok()?;
+        let time = data.created().unwrap_or(modified);
+        data.is_file().then_some(Self {
+            path,
+            time,
+            modified,
+        })
     }
 }
 
@@ -57,15 +70,17 @@ pub fn find(folders: &[PathBuf]) -> Vec<Saved> {
     let found = found
         .split(|&byte| byte == 0)
         .filter(|path| !path.is_empty());
-    let found = found.map(|path| PathBuf::from(String::from_utf8_lossy(path).into_owned()));
+    let found = found.map(|path| PathBuf::from(OsStr::from_bytes(path)));
+    let found = found.filter(|path| !path.components().any(|part| part.as_os_str() == ".Trash"));
     let entries = folders
         .iter()
         .flat_map(std::fs::read_dir)
         .flatten()
         .flatten();
-    let in_folders = entries.map(|entry| entry.path());
-    let ours = found.chain(in_folders).filter(|path| is_ours(path));
-    newest_first(ours.filter_map(Saved::new).collect())
+    let in_folders = entries
+        .map(|entry| entry.path())
+        .filter(|path| is_ours(path));
+    newest_first(found.chain(in_folders).filter_map(Saved::new).collect())
 }
 
 /// Folders that captures were saved to, with the one from the settings.
@@ -106,19 +121,43 @@ fn is_ours(path: &Path) -> bool {
     if name.starts_with("Jhotpot 20") {
         return true;
     }
+    has_mark(path).unwrap_or(false)
+}
+
+/// Whether the mark is in the file. Remembers the answer until the file changes, because folders can
+/// be full of other pictures.
+fn has_mark(path: &Path) -> Option<bool> {
+    /// The file is in iCloud only. Reading it would download it.
+    const SF_DATALESS: u32 = 0x4000_0000;
+    static KNOWN: Mutex<BTreeMap<PathBuf, (SystemTime, bool)>> = Mutex::new(BTreeMap::new());
+    let data = path.metadata().ok()?;
+    let modified = data.modified().ok()?;
+    if !data.is_file() || data.st_flags() & SF_DATALESS != 0 {
+        return None;
+    }
+    let known = KNOWN.lock().ok()?.get(path).copied();
+    if let Some((_, answer)) = known.filter(|(time, _)| *time == modified) {
+        return Some(answer);
+    }
     let mut start = Vec::new();
-    let read = File::open(path).and_then(|file| file.take(4096).read_to_end(&mut start));
+    File::open(path)
+        .and_then(|file| file.take(4096).read_to_end(&mut start))
+        .ok()?;
     let mark = format!("CreatorTool>{CREATOR}<");
-    read.is_ok()
-        && start
-            .windows(mark.len())
-            .any(|bytes| bytes == mark.as_bytes())
+    let answer = start
+        .windows(mark.len())
+        .any(|bytes| bytes == mark.as_bytes());
+    KNOWN
+        .lock()
+        .ok()?
+        .insert(path.to_path_buf(), (modified, answer));
+    Some(answer)
 }
 
 fn newest_first(mut all: Vec<Saved>) -> Vec<Saved> {
-    let mut seen = HashSet::new();
-    all.retain(|saved| seen.insert(saved.path.clone()));
+    // The same file has the same time, so that puts it next to itself.
     all.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| b.path.cmp(&a.path)));
+    all.dedup_by(|a, b| a.path == b.path);
     all.truncate(LIMIT);
     all
 }
@@ -129,40 +168,51 @@ fn source(path: &Path) -> Option<CFRetained<CGImageSource>> {
     unsafe { CGImageSource::with_url(&url, None) }
 }
 
-/// Reads a capture. Call it from a worker thread.
-pub fn open(path: &Path) -> Result<Shot, String> {
+/// A number that describes the image, such as its width.
+fn number(source: &CGImageSource, key: &CFString) -> Option<f64> {
+    // SAFETY: no options. The result is a dictionary with string keys.
+    let properties: CFRetained<CFDictionary<CFString, CFType>> =
+        unsafe { CFRetained::cast_unchecked(source.properties_at_index(0, None)?) };
+    target::number(&properties, key)
+}
+
+/// Width and height in pixels, without reading the picture itself.
+fn size(source: &CGImageSource) -> Option<(f64, f64)> {
+    // SAFETY: constant strings.
+    let (width, height) = unsafe { (kCGImagePropertyPixelWidth, kCGImagePropertyPixelHeight) };
+    Some((number(source, width)?, number(source, height)?))
+}
+
+/// Reads a capture, or gives `None` if it takes more than `limit` bytes of memory. Call it from a
+/// worker thread.
+pub fn open(path: &Path, limit: usize) -> Result<Option<Shot>, String> {
     let failed = || format!("“{}” could not be read.", crate::export::file_name(path));
     let source = source(path).ok_or_else(failed)?;
+    if size(&source).is_some_and(|(width, height)| width * height * 4.0 > limit as f64) {
+        return Ok(None);
+    }
     // SAFETY: no options. A file without a first image gives `None`.
     let image = unsafe { source.image_at_index(0, None) }.ok_or_else(failed)?;
     let frame = to_frame(&image, None).map_err(|_| failed())?;
+    // It may hold the pixels a second time.
+    drop(image);
     let scale = scale(&source);
     // A map for the long ones; the preview decides whether it is worth its space.
-    let map = (frame.height > frame.width).then(|| {
-        let mut map = Thumbnail::new(frame.width, 360);
-        map.update(&frame.data, 0);
-        Arc::new(map.frame())
-    });
-    Ok(Shot {
+    let map = (frame.height > frame.width)
+        .then(|| Arc::new(small(&frame, THUMBNAIL_WIDTH, frame.height)));
+    Ok(Some(Shot {
         frame: Arc::new(frame),
         scale,
         note: None,
         remark: None,
         map,
-    })
+    }))
 }
 
 /// Pixels per point, from the resolution in the file. Ordinary files have 72 dots per inch.
 fn scale(source: &CGImageSource) -> f64 {
-    // SAFETY: no options. The result is a dictionary with string keys, and the key is a constant.
-    let dpi = unsafe {
-        source.properties_at_index(0, None).and_then(|properties| {
-            let properties =
-                CFRetained::cast_unchecked::<CFDictionary<CFString, CFType>>(properties);
-            let dpi = properties.get(kCGImagePropertyDPIWidth)?;
-            dpi.downcast::<CFNumber>().ok()?.as_f64()
-        })
-    };
+    // SAFETY: a constant string.
+    let dpi = number(source, unsafe { kCGImagePropertyDPIWidth });
     dpi.map_or(1.0, |dpi| (dpi / 72.0).round().clamp(1.0, 4.0))
 }
 
@@ -170,17 +220,11 @@ fn scale(source: &CGImageSource) -> f64 {
 /// at full size.
 pub fn thumbnail(path: &Path, width: usize, height: usize) -> Option<Frame> {
     let source = source(path)?;
-    // SAFETY: no options for the first image, and options with the documented types for the second.
+    let (w, h) = size(&source)?;
+    // The limit is for the longer side.
+    let longer = (width as f64 * (h / w).max(1.0)).ceil();
+    // SAFETY: options with the documented types.
     let image = unsafe {
-        let properties = source.properties_at_index(0, None)?;
-        let properties = CFRetained::cast_unchecked::<CFDictionary<CFString, CFType>>(properties);
-        let size = |key| properties.get(key)?.downcast::<CFNumber>().ok()?.as_f64();
-        let (w, h) = (
-            size(objc2_image_io::kCGImagePropertyPixelWidth)?,
-            size(objc2_image_io::kCGImagePropertyPixelHeight)?,
-        );
-        // The limit is for the longer side.
-        let longer = (width as f64 * (h / w).max(1.0)).ceil();
         let limit = CFNumber::new_f64(longer);
         let keys = [
             kCGImageSourceCreateThumbnailFromImageAlways,
@@ -197,7 +241,7 @@ pub fn thumbnail(path: &Path, width: usize, height: usize) -> Option<Frame> {
 
 /// The user can get it back from there.
 pub fn move_to_trash(path: &Path) -> Result<(), String> {
-    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+    let url = NSURL::from_file_path(path).ok_or("The file name is not valid.")?;
     NSFileManager::defaultManager()
         .trashItemAtURL_resultingItemURL_error(&url, None)
         .map_err(|error| error.localizedDescription().to_string())
@@ -236,7 +280,8 @@ mod tests {
         let path = folder.join("a.png");
         let picture = frame(300, 900);
         save(&picture, 2.0, Format::Png, &path).unwrap();
-        let shot = open(&path).unwrap();
+        assert!(open(&path, 300 * 900 * 4 - 1).unwrap().is_none());
+        let shot = open(&path, 300 * 900 * 4).unwrap().unwrap();
         assert_eq!(
             (shot.frame.width, shot.frame.height, shot.scale),
             (300, 900, 2.0)
@@ -247,7 +292,7 @@ mod tests {
         assert_eq!((small.width, small.height), (100, 60));
         assert!(small.row(5)[0] < 60 && small.row(55)[0] > 150);
         std::fs::write(folder.join("b.png"), "not a picture").unwrap();
-        assert!(open(&folder.join("b.png")).is_err());
+        assert!(open(&folder.join("b.png"), usize::MAX).is_err());
         assert!(thumbnail(&folder.join("b.png"), 100, 60).is_none());
         std::fs::remove_dir_all(&folder).unwrap();
     }
@@ -277,6 +322,7 @@ mod tests {
         let at = |name: &str, seconds| Saved {
             path: name.into(),
             time: SystemTime::UNIX_EPOCH + Duration::from_secs(seconds),
+            modified: SystemTime::UNIX_EPOCH,
         };
         let all = newest_first(vec![at("a", 1), at("c", 3), at("b", 2), at("a", 1)]);
         assert_eq!(all, [at("c", 3), at("b", 2), at("a", 1)]);

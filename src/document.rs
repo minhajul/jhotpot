@@ -1,8 +1,9 @@
 //! One capture in the window: the picture with its drawing, its map and its warning.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -13,11 +14,15 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use crate::capture::Shot;
 use crate::drawing::PictureView;
 use crate::look;
-use crate::marks::Style;
+use crate::marks::{Mark, Style};
 use crate::stitch::Frame;
-use crate::viewer::{MAP_WIDTH, MapView, banner, scroll_view};
+use crate::viewer::{MAP_WIDTH, MapView, banner, needs_map, scroll_view};
 
 pub struct Document {
+    /// Of its card in the stack.
+    pub id: usize,
+    /// When the file it was read from had been changed last. `None` for a new capture.
+    pub modified: Option<SystemTime>,
     pub frame: Arc<Frame>,
     pub scale: f64,
     pub picture: Retained<PictureView>,
@@ -26,16 +31,19 @@ pub struct Document {
     /// Size of the picture, for the subtitle.
     pub size: String,
     pub remark: &'static str,
-    /// Version of the drawing in the last export.
-    pub exported: Cell<usize>,
-    /// It was copied or saved, with or without a drawing, or comes from a file.
-    pub kept: Cell<bool>,
+    /// Version of the drawing that was copied or saved last, or that is in the file: none, which
+    /// is version 0. `None` if there is only this one here.
+    pub exported: Cell<Option<usize>>,
+    /// What is hidden in the file itself, so that nobody can see it there.
+    pub hidden: RefCell<Vec<Mark>>,
 }
 
 impl Document {
     /// `space` is the size of its place in the window. `target` closes the warning.
     pub fn new(
         mtm: MainThreadMarker,
+        id: usize,
+        modified: Option<SystemTime>,
         shot: Shot,
         space: CGSize,
         style: Style,
@@ -62,7 +70,7 @@ impl Document {
             view.addSubview(&banner);
         }
         // Only worth its space if there is a lot to scroll.
-        let map = map.filter(|_| frame.height as f64 / scale > height * 1.8);
+        let map = map.filter(|_| needs_map(frame.height as f64 / scale, height));
         let map_width = if map.is_some() { MAP_WIDTH } else { 0.0 };
         let picture = PictureView::new(mtm, frame.clone(), scale, style);
         let area = CGSize::new(space.width - map_width, height);
@@ -77,19 +85,23 @@ impl Document {
         }
         let (width, height) = (look::thousands(frame.width), look::thousands(frame.height));
         Rc::new(Self {
+            id,
+            modified,
             size: format!("{width} × {height} px"),
             frame,
             scale,
             picture,
             view,
             remark: remark.unwrap_or_default(),
-            exported: Cell::new(0),
-            kept: Cell::new(false),
+            exported: Cell::new(modified.map(|_| 0)),
+            hidden: RefCell::default(),
         })
     }
 
+    /// Ends typing, so don't call it while something is borrowed.
     pub fn has_unsaved_marks(&self) -> bool {
-        self.picture.has_unsaved_marks(self.exported.get())
+        self.picture
+            .has_unsaved_marks(self.exported.get().unwrap_or(0))
     }
 }
 

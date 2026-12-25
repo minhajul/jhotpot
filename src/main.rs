@@ -253,7 +253,8 @@ fn edit_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
         ("Paste", sel!(paste:), "v"),
         ("Select All", sel!(selectAll:), "a"),
         ("Save", sel!(savePng:), "s"),
-        ("Move to Trash", sel!(removeCapture:), "\u{8}"),
+        // Text fields know this one. Without them, the window with the captures deletes.
+        ("Delete", sel!(deleteToBeginningOfLine:), "\u{8}"),
         ("Close", sel!(performClose:), "w"),
     ] {
         edit.addItem(&menu_item(mtm, title, action, key));
@@ -265,17 +266,17 @@ fn edit_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     menu
 }
 
-/// A menu item whose action is one of the delegate.
+/// A menu item with its own target.
 fn own_item(
     mtm: MainThreadMarker,
-    delegate: &Delegate,
+    target: &AnyObject,
     title: &str,
     action: objc2::runtime::Sel,
     key: &str,
 ) -> Retained<NSMenuItem> {
     let item = menu_item(mtm, title, action, key);
-    // SAFETY: the delegate implements the actions used and lives as long as the app.
-    unsafe { item.setTarget(Some(delegate)) };
+    // SAFETY: the target implements the action, and exists for as long as the menu can be used.
+    unsafe { item.setTarget(Some(target)) };
     item
 }
 

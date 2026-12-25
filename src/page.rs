@@ -18,7 +18,7 @@ use crate::stitch::{Frame, Step, Stitcher, changed_share};
 use crate::target::{self, Window};
 use crate::thumbnail::Thumbnail;
 
-const THUMBNAIL_WIDTH: usize = 360;
+pub const THUMBNAIL_WIDTH: usize = 360;
 const MAX_HEIGHT: usize = 40_000;
 /// Share of the free height to scroll per step. The rest is the overlap used for matching.
 const STEP: f64 = 0.7;

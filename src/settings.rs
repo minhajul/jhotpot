@@ -188,8 +188,7 @@ define_class!(
             panel.setCanChooseDirectories(true);
             panel.setCanCreateDirectories(true);
             panel.setPrompt(Some(ns_string!("Choose")));
-            let folder = NSString::from_str(&settings.folder.to_string_lossy());
-            panel.setDirectoryURL(Some(&NSURL::fileURLWithPath(&folder)));
+            panel.setDirectoryURL(NSURL::from_directory_path(&settings.folder).as_deref());
             if panel.runModal() == NSModalResponseOK
                 && let Some(path) = panel.URL().and_then(|url| url.path())
             {

@@ -152,6 +152,11 @@ define_class!(
 pub const MAP_WIDTH: f64 = 92.0;
 const MAP_MARGIN: f64 = 12.0;
 
+/// Whether a picture is so much higher than its place that a map is worth the space.
+pub fn needs_map(picture: f64, place: f64) -> bool {
+    picture > place * 1.8
+}
+
 impl MapView {
     /// `frame` is the place for the map in the window.
     pub fn new(

@@ -2,13 +2,11 @@
 //! toolbar with the drawing tools, Save and Copy.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use block2::RcBlock;
 use dispatch2::MainThreadBound;
@@ -20,11 +18,11 @@ use objc2::{
 use objc2_app_kit::{
     NSAnimatablePropertyContainer, NSAnimationContext, NSAppearanceCustomization,
     NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle, NSButton, NSColor, NSImage,
-    NSImageSymbolConfiguration, NSMenu, NSMenuItem, NSMenuToolbarItem, NSModalResponse,
-    NSModalResponseOK, NSSavePanel, NSScreen, NSSegmentSwitchTracking, NSSegmentedControl, NSText,
-    NSTextField, NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode,
-    NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem, NSToolbarItemVisibilityPriorityHigh,
-    NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowToolbarStyle, NSWorkspace,
+    NSImageSymbolConfiguration, NSMenu, NSMenuToolbarItem, NSModalResponse, NSModalResponseOK,
+    NSSavePanel, NSScreen, NSSegmentSwitchTracking, NSSegmentedControl, NSTextField, NSToolbar,
+    NSToolbarDelegate, NSToolbarDisplayMode, NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem,
+    NSToolbarItemVisibilityPriorityHigh, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSWindowToolbarStyle, NSWorkspace,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -44,9 +42,11 @@ use crate::settings::Settings;
 use crate::stack::{Entry, STACK_WIDTH, StackView, THUMBNAIL};
 use crate::stitch::Frame;
 use crate::threads::{Work, later, on_main, run_in_background};
-use crate::thumbnail::Thumbnail;
-use crate::viewer::MAP_WIDTH;
+use crate::thumbnail::small;
+use crate::viewer::{MAP_WIDTH, needs_map};
 
+/// Bytes in memory. Larger files are only read when they are selected.
+const AHEAD_LIMIT: usize = 100_000_000;
 const MIN_SIZE: CGSize = CGSize::new(900.0, 460.0);
 
 /// The first choice puts the tools away. In the order of `TOOL_KEYS`.
@@ -118,8 +118,31 @@ struct Item {
     id: usize,
     /// `None` until it is saved.
     file: Option<Saved>,
-    /// Files are only read when they are chosen, and let go afterwards unless something was drawn.
+    /// Files are read when they are chosen or next to the chosen one, and let go afterwards unless
+    /// something was drawn.
     document: Option<Rc<Document>>,
+    /// The file cannot be read, or is too large to do that just in case.
+    passed: bool,
+    /// The state of the file that the picture on the card shows.
+    pictured: Option<SystemTime>,
+}
+
+impl Item {
+    fn new(id: usize) -> Self {
+        Self {
+            id,
+            file: None,
+            document: None,
+            passed: false,
+            pictured: None,
+        }
+    }
+
+    /// The only one there is, neither copied nor saved.
+    fn is_only_here(&self) -> bool {
+        let exported = |d: &Rc<Document>| d.exported.get().is_some();
+        self.file.is_none() && !self.document.as_ref().is_some_and(exported)
+    }
 }
 
 struct PreviewIvars {
@@ -128,6 +151,7 @@ struct PreviewIvars {
     /// From the top of the stack down: first what is not saved, then files, newest first.
     items: RefCell<Vec<Item>>,
     next_id: Cell<usize>,
+    /// The capture in view. Not the selected one while that is still being read.
     current: RefCell<Option<Rc<Document>>>,
     /// Where the chosen capture is shown.
     place: Retained<NSView>,
@@ -143,13 +167,15 @@ struct PreviewIvars {
     width: Cell<f64>,
     /// An export is running or its dialog is open.
     busy: Cell<bool>,
-    /// Tells the threads that load small pictures to stop.
-    closed: Arc<AtomicBool>,
+    closed: Cell<bool>,
+    /// A search for files is running.
+    finding: Cell<bool>,
+    /// Files have changed since it started.
+    outdated: Cell<bool>,
+    /// A picture for a card is being loaded.
     loading: Cell<bool>,
-    /// Files next to the selected one, read before they are needed.
-    ahead: RefCell<Vec<(usize, Shot)>>,
     /// Items that are being read.
-    reading: RefCell<HashSet<usize>>,
+    reading: RefCell<Vec<usize>>,
 }
 
 define_class!(
@@ -172,7 +198,7 @@ define_class!(
 
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _: &NSNotification) {
-            self.ivars().closed.store(true, Ordering::Relaxed);
+            self.ivars().closed.set(true);
             let closed = OPEN.with_borrow_mut(Option::take);
             // Released later, because this object must survive the call it is in.
             let closed = MainThreadBound::new(closed, self.mtm());
@@ -259,10 +285,15 @@ define_class!(
             self.show_selected();
         }
 
+        #[unsafe(method(stackScrolled:))]
+        fn stack_scrolled(&self, _: Option<&AnyObject>) {
+            self.load_pictures();
+        }
+
         #[unsafe(method(showInFinder:))]
         fn show_in_finder(&self, _: Option<&AnyObject>) {
-            if let Some(file) = self.selected_file() {
-                let url = NSURL::fileURLWithPath(&NSString::from_str(&file.to_string_lossy()));
+            let file = self.ivars().stack.selected().and_then(|id| self.file_of(id));
+            if let Some(url) = file.and_then(NSURL::from_file_path) {
                 let urls = NSArray::from_retained_slice(&[url]);
                 NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&urls);
             }
@@ -270,12 +301,13 @@ define_class!(
 
         #[unsafe(method(removeCapture:))]
         fn remove_capture(&self, _: Option<&AnyObject>) {
-            // While typing, Cmd+Delete is for the text, and with a mark selected it is for that.
-            let first = self.ivars().window.firstResponder();
-            if let Some(text) = first.and_then(|first| first.downcast::<NSText>().ok()) {
-                // SAFETY: a standard action, with no sender.
-                unsafe { text.tryToPerform_with(sel!(deleteToBeginningOfLine:), None) };
-            } else if !self.picture().is_some_and(|picture| picture.remove_selection()) {
+            self.remove_selected();
+        }
+
+        // Cmd+Delete. Named like the standard action, so that it is for the text while typing.
+        #[unsafe(method(deleteToBeginningOfLine:))]
+        fn delete(&self, _: Option<&AnyObject>) {
+            if !self.picture().is_some_and(|picture| picture.remove_selection()) {
                 self.remove_selected();
             }
         }
@@ -367,7 +399,7 @@ impl Preview {
         let height = fit(picture.height, MIN_SIZE.height, screen.height);
         // Long pictures have a map.
         let beside = STACK_WIDTH
-            + if picture.height > height * 1.8 {
+            + if needs_map(picture.height, height) {
                 MAP_WIDTH
             } else {
                 0.0
@@ -445,9 +477,10 @@ impl Preview {
             color: Cell::new(color),
             width: Cell::new(width),
             busy: Cell::new(false),
-            closed: Arc::default(),
+            closed: Cell::new(false),
+            finding: Cell::new(false),
+            outdated: Cell::new(false),
             loading: Cell::new(false),
-            ahead: RefCell::default(),
             reading: RefCell::default(),
         });
         // SAFETY: the designated initializer of NSObject.
@@ -524,9 +557,31 @@ impl Preview {
         }
     }
 
-    fn document(&self, shot: Shot) -> Rc<Document> {
+    /// What happens to the selected capture happens to this. `None` if it is not in view yet.
+    fn ready(&self) -> Option<Rc<Document>> {
+        let selected = self.ivars().stack.selected()?;
+        let current = self.ivars().current.borrow().clone();
+        let ready = current.filter(|document| document.id == selected);
+        if ready.is_none() && self.ivars().reading.borrow().contains(&selected) {
+            let text = ns_string!("One moment, it is still being opened");
+            self.ivars().window.setSubtitle(text);
+        }
+        ready
+    }
+
+    fn document(&self, id: usize, modified: Option<SystemTime>, shot: Shot) -> Rc<Document> {
         let space = self.ivars().place.bounds().size;
-        Document::new(self.mtm(), shot, space, self.style(), self)
+        Document::new(self.mtm(), id, modified, shot, space, self.style(), self)
+    }
+
+    /// `f` must not call AppKit, because that may call back while the items are borrowed.
+    fn with_item<T>(&self, id: usize, f: impl FnOnce(&mut Item) -> T) -> Option<T> {
+        let mut items = self.ivars().items.borrow_mut();
+        items.iter_mut().find(|item| item.id == id).map(f)
+    }
+
+    fn file_of(&self, id: usize) -> Option<PathBuf> {
+        self.with_item(id, |item| Some(item.file.as_ref()?.path.clone()))?
     }
 
     fn new_id(&self) -> usize {
@@ -536,23 +591,27 @@ impl Preview {
     /// Puts a new capture on top of the stack.
     fn add(&self, shot: Shot) {
         let id = self.new_id();
-        let (small_width, small_height) = THUMBNAIL;
-        let frame = &shot.frame;
-        let mut small = Thumbnail::new(frame.width, small_width);
-        // Only the top of it is visible on a card.
-        let rows = (frame.width * small_height / small_width + 1).min(frame.height);
-        small.update(&frame.data[..rows * frame.width * 4], 0);
-        let item = Item {
-            id,
-            file: None,
-            document: Some(self.document(shot)),
-        };
+        let frame = shot.frame.clone();
+        let mut item = Item::new(id);
+        item.document = Some(self.document(id, None, shot));
         self.ivars().items.borrow_mut().insert(0, item);
         self.update_stack();
-        self.ivars().stack.set_picture(id, Arc::new(small.frame()));
         self.ivars().stack.select(Some(id));
         self.show_selected();
-        self.refresh();
+
+        let this = MainThreadBound::new(self.retain(), self.mtm());
+        run_in_background(move || {
+            // Only the top of it is visible on a card.
+            let (width, height) = THUMBNAIL;
+            let picture = small(&frame, width, frame.width * height / width + 1);
+            on_main(move |mtm| {
+                let this = this.get(mtm);
+                // Unless it was saved in the meantime, maybe with a drawing.
+                if this.with_item(id, |item| item.pictured.is_none()) == Some(true) {
+                    this.ivars().stack.set_picture(id, Arc::new(picture));
+                }
+            });
+        });
     }
 
     fn update_stack(&self) {
@@ -568,218 +627,227 @@ impl Preview {
 
     /// Looks for files that came or went.
     fn refresh(&self) {
+        if self.ivars().finding.replace(true) {
+            return;
+        }
         let folders = library::folders(vec![Settings::load().folder]);
         let this = MainThreadBound::new(self.retain(), self.mtm());
         run_in_background(move || {
             let found = library::find(&folders);
-            on_main(move |mtm| this.get(mtm).update_files(found));
+            on_main(move |mtm| {
+                let this = this.get(mtm);
+                let ivars = this.ivars();
+                ivars.finding.set(false);
+                if ivars.closed.get() {
+                    return;
+                }
+                if ivars.outdated.replace(false) {
+                    return this.refresh();
+                }
+                this.update_files(found);
+            });
         });
+    }
+
+    /// Jhotpot itself has saved or removed a file. A search that is running may have missed that.
+    fn files_changed(&self) {
+        self.ivars().outdated.set(self.ivars().finding.get());
+        self.refresh();
     }
 
     fn update_files(&self, found: Vec<Saved>) {
         let ivars = self.ivars();
-        if ivars.closed.load(Ordering::Relaxed) {
-            return;
-        }
         let old = ivars.items.take();
         let items = merge(old, found, || self.new_id());
         ivars.items.replace(items);
         self.update_stack();
         self.load_pictures();
         let selected = ivars.stack.selected();
-        let still_there = ivars.items.borrow().iter().any(|i| Some(i.id) == selected);
-        if !still_there {
+        if selected.is_some_and(|id| self.with_item(id, |_| ()).is_some()) {
+            self.let_go();
+            self.read_next();
+        } else {
             let first = ivars.items.borrow().first().map(|item| item.id);
             ivars.stack.select(first);
             self.show_selected();
         }
     }
 
-    /// Loads the small pictures of files, one after the other, from the top of the stack down.
+    /// Loads the pictures for the cards in view, one after the other from the top down.
     fn load_pictures(&self) {
         let ivars = self.ivars();
-        let missing = |item: &Item| {
-            let file = item.file.as_ref()?;
-            (!ivars.stack.has_picture(item.id)).then(|| (item.id, file.path.clone()))
-        };
-        let missing: Vec<_> = ivars.items.borrow().iter().filter_map(missing).collect();
-        if missing.is_empty() || ivars.loading.replace(true) {
+        if ivars.closed.get() || ivars.loading.get() {
             return;
         }
-        let closed = ivars.closed.clone();
-        let this = Arc::new(MainThreadBound::new(self.retain(), self.mtm()));
+        let near = ivars.stack.near_view();
+        let missing = ivars
+            .items
+            .borrow()
+            .iter()
+            .enumerate()
+            .find_map(|(i, item)| {
+                let file = item.file.as_ref()?;
+                let missing = near.contains(&i) && item.pictured != Some(file.modified);
+                missing.then(|| (item.id, file.clone()))
+            });
+        let Some((id, file)) = missing else { return };
+        ivars.loading.set(true);
+        let this = MainThreadBound::new(self.retain(), self.mtm());
         run_in_background(move || {
-            for (id, path) in missing {
-                if closed.load(Ordering::Relaxed) {
-                    break;
-                }
-                let picture = objc2::rc::autoreleasepool(|_| {
-                    library::thumbnail(&path, THUMBNAIL.0, THUMBNAIL.1)
-                });
-                // An unreadable file gets an empty card, or it would be tried again and again.
-                let picture = Arc::new(picture.unwrap_or(Frame {
-                    width: 1,
-                    height: 0,
-                    data: Vec::new(),
-                }));
-                let this = this.clone();
-                on_main(move |mtm| this.get(mtm).ivars().stack.set_picture(id, picture));
-            }
+            let picture = library::thumbnail(&file.path, THUMBNAIL.0, THUMBNAIL.1);
+            // An unreadable file gets an empty card, or it would be tried again and again.
+            let picture = Arc::new(picture.unwrap_or(Frame {
+                width: 1,
+                height: 0,
+                data: Vec::new(),
+            }));
             on_main(move |mtm| {
                 let this = this.get(mtm);
                 this.ivars().loading.set(false);
-                // Files that were found in the meantime.
+                let known = this.with_item(id, |item| item.pictured = Some(file.modified));
+                if known.is_some() {
+                    this.ivars().stack.set_picture(id, picture);
+                }
                 this.load_pictures();
             });
         });
     }
 
-    fn selected_file(&self) -> Option<PathBuf> {
-        self.file_of(self.ivars().stack.selected()?)
-    }
-
-    fn file_of(&self, id: usize) -> Option<PathBuf> {
-        let items = self.ivars().items.borrow();
-        let item = items.iter().find(|item| item.id == id)?;
-        item.file.as_ref().map(|file| file.path.clone())
-    }
-
-    /// Shows the capture that is selected in the stack, and reads it first if necessary.
+    /// Shows the capture that is selected in the stack, as soon as it is read.
     fn show_selected(&self) {
-        let ivars = self.ivars();
-        let selected = ivars.stack.selected();
-        let near = self.near_selected();
-        // Let go of files that were only looked at, except those next to this one.
-        for item in ivars.items.borrow_mut().iter_mut() {
-            let done = item.file.is_some() && Some(item.id) != selected && !near.contains(&item.id);
-            let drawn = |d: &Rc<Document>| d.has_unsaved_marks();
-            if done && !item.document.as_ref().is_some_and(drawn) {
-                item.document = None;
-            }
+        let selected = self.ivars().stack.selected();
+        let state = selected.and_then(|id| {
+            self.with_item(id, |item| {
+                item.passed = false;
+                (item.document.clone(), item.file.is_some())
+            })
+        });
+        if !matches!(state, Some((None, true))) {
+            self.show_document(state.and_then(|(document, _)| document));
         }
-        ivars
-            .ahead
-            .borrow_mut()
-            .retain(|(id, _)| near.contains(id) || Some(*id) == selected);
-
-        let document = {
-            let items = ivars.items.borrow();
-            let item = items.iter().find(|item| Some(item.id) == selected);
-            item.and_then(|item| item.document.clone())
-        };
-        let ready = {
-            let mut ahead = ivars.ahead.borrow_mut();
-            let index = ahead.iter().position(|(id, _)| Some(*id) == selected);
-            index.map(|index| ahead.swap_remove(index))
-        };
-        match (document, ready, selected) {
-            (Some(document), ..) => self.show_document(Some(document)),
-            (None, Some((id, shot)), _) => self.opened(id, Ok(shot)),
-            (None, None, Some(id)) if self.file_of(id).is_some() => self.read(id),
-            _ => self.show_document(None),
-        }
-        // The next one is probably above or below, so have it ready.
-        for id in near {
-            self.read_ahead(id);
-        }
+        self.read_next();
     }
 
-    /// The cards above and below the selected one.
+    /// The selected card and the ones below and above it.
     fn near_selected(&self) -> Vec<usize> {
         let items = self.ivars().items.borrow();
         let selected = self.ivars().stack.selected();
         let Some(index) = items.iter().position(|item| Some(item.id) == selected) else {
             return Vec::new();
         };
-        let near = [index.checked_add(1), index.checked_sub(1)];
+        let near = [Some(index), index.checked_add(1), index.checked_sub(1)];
         let near = near.into_iter().flatten().filter_map(|i| items.get(i));
         near.map(|item| item.id).collect()
     }
 
-    fn read_ahead(&self, id: usize) {
-        /// Bytes of a file. Larger ones would take a lot of memory just in case.
-        const LIMIT: u64 = 25_000_000;
+    /// Lets go of files that were only looked at, except those next to the selected one.
+    fn let_go(&self) {
         let ivars = self.ivars();
-        let open = |item: &Item| item.id == id && item.document.is_some();
-        let known = ivars.items.borrow().iter().any(open)
-            || ivars.ahead.borrow().iter().any(|(ready, _)| *ready == id);
-        let size = self.file_of(id).and_then(|path| path.metadata().ok());
-        if !known && size.is_some_and(|data| data.len() <= LIMIT) {
-            self.read(id);
+        let near = self.near_selected();
+        let current = ivars.current.borrow().as_ref().map(|document| document.id);
+        let in_use = |id| Some(id) == ivars.stack.selected() || Some(id) == current;
+        let open = |item: &Item| Some((item.document.clone()?, item.file.as_ref()?.modified));
+        let open: Vec<_> = ivars.items.borrow().iter().filter_map(open).collect();
+        for (document, modified) in open.into_iter().filter(|(d, _)| !in_use(d.id)) {
+            let as_in_file =
+                document.modified == Some(modified) && document.picture.marks().0.is_empty();
+            let small = document.frame.data.len() <= AHEAD_LIMIT;
+            let keep = near.contains(&document.id) && as_in_file && small;
+            if !keep && !document.has_unsaved_marks() {
+                self.with_item(document.id, |item| item.document.take());
+            }
         }
     }
 
-    /// Reads a file on a worker thread, and shows it if it is still the selected one then.
-    fn read(&self, id: usize) {
-        let Some(path) = self.file_of(id) else { return };
-        if !self.ivars().reading.borrow_mut().insert(id) {
-            return;
-        }
-        let this = MainThreadBound::new(self.retain(), self.mtm());
-        run_in_background(move || {
-            let shot = library::open(&path);
-            on_main(move |mtm| {
-                let this = this.get(mtm);
-                let ivars = this.ivars();
-                ivars.reading.borrow_mut().remove(&id);
-                if ivars.closed.load(Ordering::Relaxed) {
+    /// Reads the selected file if necessary. Then the ones next to it, because one of them is
+    /// probably the next to be selected.
+    fn read_next(&self) {
+        for (i, id) in self.near_selected().into_iter().enumerate() {
+            {
+                let reading = self.ivars().reading.borrow();
+                // The selected one does not wait for one that was only passed on the way.
+                let room = if i == 0 { 3 } else { 1 };
+                if reading.contains(&id) {
+                    continue;
+                } else if reading.len() >= room {
                     return;
                 }
-                if ivars.stack.selected() == Some(id) {
-                    this.opened(id, shot);
-                } else if let (Ok(shot), true) = (shot, this.near_selected().contains(&id)) {
-                    ivars.ahead.borrow_mut().push((id, shot));
+            }
+            let file = self.with_item(id, |item| {
+                let wanted = item.document.is_none() && !item.passed;
+                item.file.clone().filter(|_| wanted)
+            });
+            if let Some(file) = file.flatten() {
+                self.read(id, file, if i == 0 { usize::MAX } else { AHEAD_LIMIT });
+            }
+        }
+    }
+
+    fn read(&self, id: usize, file: Saved, limit: usize) {
+        self.ivars().reading.borrow_mut().push(id);
+        let this = MainThreadBound::new(self.retain(), self.mtm());
+        run_in_background(move || {
+            let shot = library::open(&file.path, limit);
+            on_main(move |mtm| {
+                let this = this.get(mtm);
+                this.ivars()
+                    .reading
+                    .borrow_mut()
+                    .retain(|other| *other != id);
+                if !this.ivars().closed.get() {
+                    this.was_read(id, file.modified, shot);
+                    this.read_next();
                 }
             });
         });
     }
 
-    fn opened(&self, id: usize, shot: Result<Shot, String>) {
+    fn was_read(&self, id: usize, modified: SystemTime, shot: Result<Option<Shot>, String>) {
         let ivars = self.ivars();
-        let document = match shot {
-            Ok(shot) => self.document(shot),
-            Err(message) => {
-                self.show_document(None);
-                return ivars.window.setSubtitle(&NSString::from_str(&message));
+        let selected = ivars.stack.selected() == Some(id);
+        match shot {
+            Ok(Some(shot)) if self.near_selected().contains(&id) => {
+                let document = self.document(id, Some(modified), shot);
+                self.with_item(id, |item| item.document = Some(document.clone()));
+                if selected {
+                    self.show_document(Some(document));
+                }
             }
-        };
-        document.kept.set(true);
-        if let Some(item) = ivars
-            .items
-            .borrow_mut()
-            .iter_mut()
-            .find(|item| item.id == id)
-        {
-            item.document = Some(document.clone());
+            // The user has gone on to another one.
+            Ok(Some(_)) => {}
+            // Too large to read ahead. If it was selected in the meantime, it is read after all.
+            Ok(None) => {
+                self.with_item(id, |item| item.passed = !selected);
+            }
+            Err(message) => {
+                self.with_item(id, |item| item.passed = true);
+                if selected {
+                    self.show_document(None);
+                    ivars.window.setSubtitle(&NSString::from_str(&message));
+                }
+            }
         }
-        self.show_document(Some(document));
     }
 
     /// Puts `new` in place of `old`, with a short fade between them.
     fn fade_to(&self, new: &NSView, old: Option<&NSView>) {
         const TIME: f64 = 0.16;
         let place = &self.ivars().place;
-        // What is left of an earlier fade, when the user is quick.
+        let calm = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+        let old = old.filter(|old| !calm && *old != new);
+        // Also what is left of an earlier fade, when the user is quick.
         for view in place.subviews().iter() {
-            if !std::ptr::eq(&*view, new) && !old.is_some_and(|old| std::ptr::eq(&*view, old)) {
+            if *view != *new && Some(&*view) != old {
                 view.removeFromSuperview();
             }
         }
-        let calm = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
-        let Some(old) = old.filter(|old| !calm && !std::ptr::eq(*old, new)) else {
-            new.setAlphaValue(1.0);
-            place.addSubview(new);
-            return old
-                .filter(|old| !std::ptr::eq(*old, new))
-                .into_iter()
-                .for_each(|old| {
-                    old.removeFromSuperview();
-                });
+        // Above the old one, which stays visible until it is covered.
+        place.addSubview(new);
+        let Some(old) = old else {
+            return new.setAlphaValue(1.0);
         };
         old.setAlphaValue(1.0);
         new.setAlphaValue(0.0);
-        // Above the old one, which stays visible until it is covered.
-        place.addSubview(new);
         let view = new.retain();
         let changes = RcBlock::new(move |context: NonNull<NSAnimationContext>| {
             // SAFETY: the context is valid during the call.
@@ -788,9 +856,9 @@ impl Preview {
         });
         let (this, old) = (self.retain(), old.retain());
         let done = RcBlock::new(move || {
-            let current = this.ivars().current.borrow();
             // Unless the user has gone back to it.
-            if !current.as_ref().is_some_and(|current| current.view == old) {
+            let current = this.ivars().current.borrow().clone();
+            if !current.is_some_and(|current| current.view == old) {
                 old.removeFromSuperview();
             }
         });
@@ -807,7 +875,7 @@ impl Preview {
     fn show_document(&self, document: Option<Rc<Document>>) {
         let ivars = self.ivars();
         let old = ivars.current.replace(document.clone());
-        ivars.empty.setHidden(document.is_some());
+        ivars.empty.setHidden(!ivars.items.borrow().is_empty());
         ivars.copy_button.setEnabled(document.is_some());
         ivars.tools.setEnabled(document.is_some());
         let Some(document) = document else {
@@ -835,6 +903,7 @@ impl Preview {
         if !in_stack {
             ivars.window.makeFirstResponder(Some(&document.picture));
         }
+        self.let_go();
     }
 
     /// Moves the selected file to the Trash, or drops a capture that is not saved.
@@ -843,18 +912,16 @@ impl Preview {
         let Some(id) = ivars.stack.selected() else {
             return;
         };
-        let file = self.selected_file();
-        let current = ivars.current.borrow().clone();
-        let drawn = current.as_ref().is_some_and(|d| d.has_unsaved_marks());
-        let lost = file.is_none() && current.is_some_and(|d| !d.kept.get());
-        if drawn && !confirm_discard(self.mtm(), "Delete") {
+        let document = self.with_item(id, |item| item.document.clone()).flatten();
+        let drawn = document.is_some_and(|document| document.has_unsaved_marks());
+        let only_here = self.with_item(id, |item| item.is_only_here()) == Some(true);
+        let sure = if drawn {
+            confirm_discard(self.mtm(), "Delete")
+        } else {
+            !only_here || confirm_unsaved(self.mtm(), 1, "Discard")
+        };
+        if !sure || self.file_of(id).is_some_and(|path| !self.trash(&path)) {
             return;
-        }
-        if lost && !drawn && !confirm_unsaved(self.mtm(), 1, "Discard") {
-            return;
-        }
-        if let Some(Err(message)) = file.map(|path| library::move_to_trash(&path)) {
-            return show_error(self.mtm(), "It could not be moved to the Trash", &message);
         }
         let next = {
             let mut items = ivars.items.borrow_mut();
@@ -868,25 +935,35 @@ impl Preview {
         self.update_stack();
         ivars.stack.select(next);
         self.show_selected();
+        self.files_changed();
+    }
+
+    /// Returns whether it worked, and says so if not.
+    fn trash(&self, path: &Path) -> bool {
+        let result = library::move_to_trash(path);
+        if let Err(message) = &result {
+            show_error(self.mtm(), "It could not be moved to the Trash", message);
+        }
+        result.is_ok()
     }
 
     /// Whether closing or quitting is fine. Asks if work would be lost.
     fn may_lose(&self, action: &str) -> bool {
-        let documents: Vec<(Rc<Document>, bool)> = {
-            let items = self.ivars().items.borrow();
-            let open = items
-                .iter()
-                .filter_map(|i| Some((i.document.clone()?, i.file.is_none())));
-            open.collect()
-        };
-        if documents.iter().any(|(d, _)| d.has_unsaved_marks()) {
+        let open = |item: &Item| item.document.clone();
+        let open: Vec<_> = self
+            .ivars()
+            .items
+            .borrow()
+            .iter()
+            .filter_map(open)
+            .collect();
+        if open.iter().any(|document| document.has_unsaved_marks()) {
             return confirm_discard(self.mtm(), action);
         }
         // Closing the only capture is how to say no to it. Several may have been forgotten.
-        let unsaved = documents
-            .iter()
-            .filter(|(d, new)| *new && !d.kept.get())
-            .count();
+        let items = self.ivars().items.borrow();
+        let unsaved = items.iter().filter(|item| item.is_only_here()).count();
+        drop(items);
         unsaved < 2 || confirm_unsaved(self.mtm(), unsaved, action)
     }
 
@@ -950,18 +1027,7 @@ impl Preview {
                     ("Save as PNG…", sel!(savePng:)),
                     ("Save as PDF…", sel!(savePdf:)),
                 ] {
-                    // SAFETY: this object implements the actions and outlives the menu.
-                    let entry = unsafe {
-                        NSMenuItem::initWithTitle_action_keyEquivalent(
-                            NSMenuItem::alloc(mtm),
-                            &NSString::from_str(title),
-                            Some(action),
-                            ns_string!(""),
-                        )
-                    };
-                    // SAFETY: as above.
-                    unsafe { entry.setTarget(Some(self)) };
-                    menu.addItem(&entry);
+                    menu.addItem(&crate::own_item(mtm, self, title, action, ""));
                 }
                 item.setMenu(&menu);
                 item.setShowsIndicator(true);
@@ -988,19 +1054,16 @@ impl Preview {
     }
 
     /// What an export needs, ready to be sent to a worker thread.
-    fn start_export(&self) -> Option<Export> {
-        let id = self.ivars().stack.selected()?;
-        let document = self.ivars().current.borrow().clone()?;
+    fn start_export(&self, document: Rc<Document>) -> Export {
         let (marks, version) = document.picture.marks();
-        Some(Export {
+        Export {
             frame: document.frame.clone(),
             scale: document.scale,
             marks,
             version,
-            id,
             origin: MainThreadBound::new((self.retain(), document), self.mtm()),
             work: Work::start(),
-        })
+        }
     }
 
     /// Shows the size of the picture and what just happened, under the title.
@@ -1016,45 +1079,34 @@ impl Preview {
         ivars.window.setSubtitle(&NSString::from_str(&subtitle));
     }
 
-    /// A capture is in a PNG file now.
-    fn was_saved(&self, id: usize, path: PathBuf, hides: bool) {
+    /// A capture is in a PNG file now, with these marks on it.
+    fn was_saved(&self, document: &Document, path: PathBuf, marks: &[Mark]) {
         library::remember_folder(&path);
-        let original = {
-            let mut items = self.ivars().items.borrow_mut();
-            let item = items.iter_mut().find(|item| item.id == id);
-            item.and_then(|item| match &item.file {
-                Some(file) => Some(file.path.clone()),
-                None => {
-                    item.file = Saved::new(path.clone());
-                    None
-                }
-            })
+        let is_hidden = |mark: &Mark| mark.tool == Tool::Hide;
+        let hidden: Vec<Mark> = marks.iter().filter(|m| is_hidden(m)).cloned().collect();
+        let original = self
+            .file_of(document.id)
+            .filter(|original| *original != path);
+        let Some(original) = original else {
+            // Its first file, or the same one again.
+            document.hidden.replace(hidden);
+            let file = Saved::new(path);
+            self.with_item(document.id, |item| item.file = file);
+            self.update_stack();
+            return self.files_changed();
         };
-        // Saved over itself, so the card shows an old picture.
-        if original.as_ref() == Some(&path) {
-            self.ivars().stack.forget_picture(id);
-            self.ivars()
-                .ahead
-                .borrow_mut()
-                .retain(|(ready, _)| *ready != id);
-        }
-        self.update_stack();
-        self.refresh();
-        let Some(original) = original.filter(|original| hides && *original != path) else {
+        self.files_changed();
+        let known = document.hidden.borrow().clone();
+        if hidden.iter().all(|mark| known.contains(mark)) {
             return;
-        };
-        let question = format!(
+        }
+        let text = format!(
             "“{}” is unchanged. Only the copy you just saved hides it.",
             export::file_name(&original)
         );
         let title = "The original still shows what you covered";
-        if confirm(self.mtm(), title, &question, "Move Original to Trash") {
-            match library::move_to_trash(&original) {
-                Ok(()) => self.refresh(),
-                Err(message) => {
-                    show_error(self.mtm(), "It could not be moved to the Trash", &message);
-                }
-            }
+        if confirm(self.mtm(), title, &text, "Move Original to Trash") && self.trash(&original) {
+            self.files_changed();
         }
     }
 
@@ -1071,12 +1123,12 @@ impl Preview {
     }
 
     fn copy(&self) {
-        if self.ivars().busy.replace(true) {
+        if self.ivars().busy.get() {
             return;
         }
-        let Some(export) = self.start_export() else {
-            return self.ivars().busy.set(false);
-        };
+        let Some(document) = self.ready() else { return };
+        self.ivars().busy.set(true);
+        let export = self.start_export(document);
         self.set_copy_title("Copying…");
         run_in_background(move || {
             let data = export
@@ -1098,20 +1150,22 @@ impl Preview {
     }
 
     fn save(&self, format: Format) {
-        if self.ivars().current.borrow().is_none() || self.ivars().busy.replace(true) {
+        if self.ivars().busy.get() {
             return;
         }
+        // Decided now: a new capture can be on top when the dialog is done.
+        let Some(document) = self.ready() else { return };
+        self.ivars().busy.set(true);
         let panel = NSSavePanel::savePanel(self.mtm());
         // A file stays as it is; what is drawn on it is saved as a copy next to it.
-        let original = self.selected_file();
+        let original = self.file_of(document.id);
         let stem = original.as_ref().and_then(|path| path.file_stem());
         let name = stem.map_or_else(export::default_name, |stem| {
             format!("{} edited", stem.to_string_lossy())
         });
         let name = format!("{name}.{}", format.extension());
         if let Some(folder) = original.as_ref().and_then(|path| path.parent()) {
-            let folder = NSString::from_str(&folder.to_string_lossy());
-            panel.setDirectoryURL(Some(&NSURL::fileURLWithPath(&folder)));
+            panel.setDirectoryURL(NSURL::from_directory_path(folder).as_deref());
         }
         panel.setNameFieldStringValue(&NSString::from_str(&name));
         let extension = NSString::from_str(format.extension());
@@ -1129,9 +1183,7 @@ impl Preview {
                 return this.finished(Ok(String::new()));
             };
             this.set_status("Saving…");
-            let Some(export) = this.start_export() else {
-                return this.finished(Ok(String::new()));
-            };
+            let export = this.start_export(document.clone());
             run_in_background(move || {
                 let path = PathBuf::from(path);
                 let saved = export
@@ -1147,46 +1199,28 @@ impl Preview {
 
 /// Adds and removes files, and keeps everything that is not in a file. What stays keeps its id, so the
 /// stack does not jump.
-fn merge(old: Vec<Item>, found: Vec<Saved>, mut new_id: impl FnMut() -> usize) -> Vec<Item> {
-    let (mut items, mut files) = (Vec::new(), Vec::new());
-    for mut item in old {
-        let gone = item
-            .file
-            .as_ref()
-            .is_some_and(|file| !found.iter().any(|f| f.path == file.path));
-        if gone
-            && item
-                .document
-                .as_ref()
-                .is_some_and(|d| d.has_unsaved_marks())
-        {
-            // Deleted elsewhere while it was drawn on.
-            item.file = None;
-        } else if gone {
-            continue;
-        }
-        if item.file.is_none() {
-            items.push(item);
-        } else {
-            files.push(item);
-        }
-    }
+fn merge(mut old: Vec<Item>, found: Vec<Saved>, mut new_id: impl FnMut() -> usize) -> Vec<Item> {
+    let mut files = Vec::new();
     for saved in found {
-        let known = files
-            .iter()
-            .position(|i| i.file.as_ref().is_some_and(|f| f.path == saved.path));
-        let mut item = known.map_or_else(
-            || Item {
-                id: new_id(),
-                file: None,
-                document: None,
-            },
-            |index| files.swap_remove(index),
-        );
+        let same = |item: &Item| item.file.as_ref().is_some_and(|f| f.path == saved.path);
+        let known = old.iter().position(same);
+        let mut item = known.map_or_else(|| Item::new(new_id()), |index| old.remove(index));
+        if item.file.as_ref() != Some(&saved) {
+            item.passed = false;
+        }
         item.file = Some(saved);
-        items.push(item);
+        files.push(item);
     }
-    items
+    // The others were never saved, or their files are gone. What was drawn on those stays.
+    let drawn = |item: &Item| {
+        item.document
+            .as_ref()
+            .is_some_and(|d| d.has_unsaved_marks())
+    };
+    old.retain(|item| item.file.is_none() || drawn(item));
+    old.iter_mut().for_each(|item| item.file = None);
+    old.extend(files);
+    old
 }
 
 /// An export in progress, with the drawing as it was when it started.
@@ -1195,8 +1229,6 @@ struct Export {
     scale: f64,
     marks: Vec<Mark>,
     version: usize,
-    /// Of the item in the stack.
-    id: usize,
     origin: MainThreadBound<(Retained<Preview>, Rc<Document>)>,
     work: Work,
 }
@@ -1217,13 +1249,11 @@ impl Export {
         self.work.finish(mtm, result.is_ok());
         let ok = result.is_ok();
         if ok {
-            document.exported.set(self.version);
-            document.kept.set(true);
+            document.exported.set(Some(self.version));
         }
         preview.finished(result);
         if let Some((path, Format::Png)) = saved.filter(|_| ok) {
-            let hides = self.marks.iter().any(|mark| mark.tool == Tool::Hide);
-            preview.was_saved(self.id, path, hides);
+            preview.was_saved(document, path, &self.marks);
         }
     }
 }
