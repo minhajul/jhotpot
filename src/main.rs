@@ -3,6 +3,7 @@
 //! The main thread owns all AppKit objects and the `App` state below. Captures and exports run on
 //! worker threads and report back with `on_main`.
 
+mod access;
 mod capture;
 mod drawing;
 mod export;
@@ -20,7 +21,6 @@ mod target;
 mod threads;
 mod thumbnail;
 mod viewer;
-mod welcome;
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -33,8 +33,8 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSApplicationTerminateReply, NSBeep, NSEventModifierFlags, NSImage, NSMenu, NSMenuItem,
-    NSSquareStatusItemLength, NSStatusBar, NSStatusItem, NSWindow, NSWorkspace,
+    NSApplicationTerminateReply, NSBeep, NSEventModifierFlags, NSImage, NSMenu, NSMenuDelegate,
+    NSMenuItem, NSSquareStatusItemLength, NSStatusBar, NSStatusItem, NSWindow, NSWorkspace,
 };
 use objc2_core_foundation::CGRect;
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString, ns_string};
@@ -49,12 +49,12 @@ use threads::{Work, later, on_main, run_in_background};
 
 const MENU: [(&str, &str, &Shortcut); 3] = [
     (
-        "Capture Entire Page",
+        "Entire Page",
         "arrow.up.and.down.text.horizontal",
         &ENTIRE_PAGE,
     ),
-    ("Capture Visible Part", "macwindow", &VISIBLE_PART),
-    ("Capture Selection", "rectangle.dashed", &SELECTION),
+    ("Window", "macwindow", &VISIBLE_PART),
+    ("Selection", "rectangle.dashed", &SELECTION),
 ];
 
 /// Main thread state.
@@ -62,6 +62,8 @@ const MENU: [(&str, &str, &Shortcut); 3] = [
 struct App {
     delegate: Option<Retained<Delegate>>,
     status_item: Option<Retained<NSStatusItem>>,
+    /// The menu item about a missing permission, and the line below it.
+    warning: Vec<Retained<NSMenuItem>>,
     /// Kept registered for as long as the app runs.
     _hot_keys: Vec<HotKey>,
     /// The capture in progress, from its start until its result is shown.
@@ -118,6 +120,22 @@ define_class!(
         }
     }
 
+    // SAFETY: the signature matches the protocol.
+    unsafe impl NSMenuDelegate for Delegate {
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn menu_needs_update(&self, _: &NSMenu) {
+            let missing = Permission::first_missing();
+            let items = app(|a| a.warning.clone());
+            for item in &items {
+                item.setHidden(missing.is_none());
+            }
+            if let (Some(item), Some(permission)) = (items.first(), missing) {
+                let title = format!("Allow {}…", permission.name());
+                item.setTitle(&NSString::from_str(&title));
+            }
+        }
+    }
+
     // Menu and button actions, all with the standard signature.
     impl Delegate {
         #[unsafe(method(capture:))]
@@ -128,12 +146,6 @@ define_class!(
         #[unsafe(method(showSettings:))]
         fn show_settings(&self, _: Option<&AnyObject>) {
             settings::show(self.mtm());
-            forget_shown_windows();
-        }
-
-        #[unsafe(method(showWelcome:))]
-        fn show_welcome(&self, _: Option<&AnyObject>) {
-            welcome::show(self.mtm());
             forget_shown_windows();
         }
 
@@ -160,12 +172,21 @@ fn main() {
 fn set_up(mtm: MainThreadMarker, delegate: &Delegate) {
     let installed = hotkeys::install(shortcut_pressed);
     let menu = NSMenu::new(mtm);
+    menu.setDelegate(Some(ProtocolObject::from_ref(delegate)));
+    // Only shown while a permission is missing; see `menuNeedsUpdate:`.
+    let warning = own_item(mtm, delegate, "", sel!(showSettings:), "");
+    warning.setImage(Some(&look::symbol("exclamationmark.triangle", "")));
+    let line = NSMenuItem::separatorItem(mtm);
+    menu.addItem(&warning);
+    menu.addItem(&line);
+    menu.addItem(&NSMenuItem::sectionHeaderWithTitle(
+        ns_string!("Capture"),
+        mtm,
+    ));
     let mut hot_keys = Vec::new();
     for (title, image, shortcut) in MENU {
         let hot_key = installed.then(|| HotKey::register(shortcut)).flatten();
-        let item = menu_item(mtm, title, sel!(capture:), shortcut.key);
-        // SAFETY: the delegate implements `capture:` and lives as long as the app.
-        unsafe { item.setTarget(Some(delegate)) };
+        let item = own_item(mtm, delegate, title, sel!(capture:), shortcut.key);
         item.setTag(shortcut.id as isize);
         item.setImage(Some(&look::symbol(image, "")));
         item.setKeyEquivalentModifierMask(
@@ -182,15 +203,10 @@ fn set_up(mtm: MainThreadMarker, delegate: &Delegate) {
         menu.addItem(&item);
     }
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-    for (title, action, key) in [
-        ("Settings…", sel!(showSettings:), ","),
-        ("Permissions and Shortcuts…", sel!(showWelcome:), ""),
-    ] {
-        let item = menu_item(mtm, title, action, key);
-        // SAFETY: the delegate implements both actions and lives as long as the app.
-        unsafe { item.setTarget(Some(delegate)) };
-        menu.addItem(&item);
-    }
+    let settings = own_item(mtm, delegate, "Settings…", sel!(showSettings:), ",");
+    settings.setImage(Some(&look::symbol("gearshape", "")));
+    menu.addItem(&settings);
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
     menu.addItem(&menu_item(mtm, "Quit Jhotpot", sel!(terminate:), "q"));
 
     let status_item = NSStatusBar::systemStatusBar().statusItemWithLength(NSSquareStatusItemLength);
@@ -198,10 +214,11 @@ fn set_up(mtm: MainThreadMarker, delegate: &Delegate) {
     app(|a| {
         a.status_item = Some(status_item);
         a._hot_keys = hot_keys;
+        a.warning = vec![warning, line];
     });
     set_icon(mtm, &look::menu_bar_icon());
     NSApplication::sharedApplication(mtm).setMainMenu(Some(&edit_menu(mtm)));
-    welcome::show_once(mtm);
+    settings::show_once(mtm);
 }
 
 fn set_icon(mtm: MainThreadMarker, image: &NSImage) {
@@ -233,6 +250,20 @@ fn edit_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     let menu = NSMenu::new(mtm);
     menu.addItem(&item);
     menu
+}
+
+/// A menu item whose action is one of the delegate.
+fn own_item(
+    mtm: MainThreadMarker,
+    delegate: &Delegate,
+    title: &str,
+    action: objc2::runtime::Sel,
+    key: &str,
+) -> Retained<NSMenuItem> {
+    let item = menu_item(mtm, title, action, key);
+    // SAFETY: the delegate implements the actions used and lives as long as the app.
+    unsafe { item.setTarget(Some(delegate)) };
+    item
 }
 
 fn menu_item(
@@ -395,7 +426,6 @@ fn scroll_page(mtm: MainThreadMarker, window: Window, area: CGRect) {
 fn begin() {
     let mut hidden = preview::windows();
     hidden.extend(settings::window());
-    hidden.extend(welcome::window());
     hidden.retain(|window| window.isVisible());
     for window in &hidden {
         window.orderOut(None);
@@ -426,11 +456,11 @@ fn finish(mtm: MainThreadMarker, result: Result<Option<Shot>, CaptureError>) {
         window.orderFrontRegardless();
     }
     drop(capture);
-    welcome::keep_watching();
+    settings::keep_watching();
     match result {
         Ok(Some(shot)) => deliver(mtm, shot),
         Ok(None) => {}
-        Err(CaptureError::NotPermitted) => welcome::show(mtm),
+        Err(CaptureError::NotPermitted) => settings::show(mtm),
         Err(CaptureError::Failed(message)) => show_error(mtm, "The capture failed", &message),
     }
 }

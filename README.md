@@ -33,16 +33,16 @@ cd jhotpot
 open dist/Jhotpot.app
 ```
 
-Look for two overlapping squares in the menu bar; there is no Dock icon. The first time, a window
-helps you with the [permissions](#permissions). To keep the app, move it to your Applications folder.
+Look for two overlapping squares in the menu bar; there is no Dock icon. The first time, the
+settings open to help you with the [permissions](#permissions). To keep the app, move it to your Applications folder.
 
 ## Capture
 
-| What                     | Shortcut    |                                                        |
-| ------------------------ | ----------- | ------------------------------------------------------ |
-| Entire page              | Shift+Cmd+1 | The page in the active window, from top to bottom      |
-| Visible part of a window | Shift+Cmd+2 | The active window as it looks now                      |
-| Selection                | Shift+Cmd+6 | A rectangle that you drag, with its size in pixels     |
+| Menu        | Shortcut    |                                                        |
+| ----------- | ----------- | ------------------------------------------------------ |
+| Entire Page | Shift+Cmd+1 | The page in the active window, from top to bottom      |
+| Window      | Shift+Cmd+2 | The active window as it looks now                      |
+| Selection   | Shift+Cmd+6 | A rectangle that you drag, with its size in pixels     |
 
 **While an entire page is captured,** leave the window alone. The panel marks the last two pictures in
 yellow and blue, and the part where they were joined in green. Press Stop or Esc to end early and keep
@@ -102,8 +102,8 @@ To change the shortcuts, edit the top of `src/hotkeys.rs` and build again.
 
 ## Permissions
 
-macOS asks before an app may see or scroll other apps. **Permissions and Shortcuts…** in the menu shows
-what is allowed and what is missing.
+macOS asks before an app may see or scroll other apps. The top of **Settings…** shows what is
+allowed and what is missing. As long as something is missing, the menu has a line for it too.
 
 | Permission           | Needed for                                                                    |
 | -------------------- | ----------------------------------------------------------------------------- |
@@ -115,7 +115,7 @@ Click **Reopen Jhotpot** after you turn on Screen Recording.
 ### If macOS asks again after a rebuild
 
 Without a certificate, macOS takes every build for a different app. The switches in System Settings
-still look on, but no longer count. Click **Start Over** in the permissions window and allow them again.
+still look on, but no longer count. Click **Start Over** in the settings and allow them again.
 
 To avoid this, sign with a certificate of your own:
 

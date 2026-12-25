@@ -11,7 +11,7 @@ use objc2_core_foundation::{CFBoolean, CFDictionary};
 use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
 use objc2_foundation::{NSString, NSURL, NSUserDefaults, ns_string};
 
-use crate::welcome;
+use crate::settings;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Permission {
@@ -20,6 +20,24 @@ pub enum Permission {
 }
 
 impl Permission {
+    pub const ALL: [Self; 2] = [Self::ScreenRecording, Self::Accessibility];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ScreenRecording => "Screen Recording",
+            Self::Accessibility => "Accessibility",
+        }
+    }
+
+    pub fn first_missing() -> Option<Self> {
+        Self::ALL.into_iter().find(|p| !p.granted())
+    }
+
+    /// Still missing although the user was asked.
+    pub fn refused(self) -> bool {
+        self.asked() && !self.granted()
+    }
+
     pub fn granted(self) -> bool {
         match self {
             Self::ScreenRecording => CGPreflightScreenCaptureAccess(),
@@ -57,16 +75,16 @@ impl Permission {
     }
 
     /// Whether the user was asked before.
-    pub fn asked(self) -> bool {
+    fn asked(self) -> bool {
         NSUserDefaults::standardUserDefaults().boolForKey(self.asked_key())
     }
 
-    /// Checks the permission right before it is needed. If it is missing, this opens the window
-    /// that explains it and returns `false`.
+    /// Checks the permission right before it is needed. If it is missing, this opens the settings,
+    /// where it can be allowed, and returns `false`.
     pub fn ensure(self, mtm: MainThreadMarker) -> bool {
         let granted = self.granted();
         if !granted {
-            welcome::show(mtm);
+            settings::show(mtm);
         }
         granted
     }

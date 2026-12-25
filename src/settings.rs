@@ -2,26 +2,32 @@
 //!
 //! Choices are stored by index in the user defaults, so the order of the variants must not change.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::path::PathBuf;
+use std::time::Duration;
 
+use dispatch2::MainThreadBound;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSButton, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSLineBreakMode,
-    NSModalResponseOK, NSOpenPanel, NSPopUpButton, NSSwitch, NSTextField, NSView, NSWindow,
+    NSBackingStoreType, NSButton, NSColor, NSControlStateValueOff, NSControlStateValueOn,
+    NSLineBreakMode, NSModalResponseOK, NSOpenPanel, NSPopUpButton, NSScreen, NSScrollView,
+    NSSwitch, NSTextField, NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
 };
-use objc2_core_foundation::{CGRect, CGSize};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
     NSArray, NSObject, NSObjectProtocol, NSString, NSURL, NSUserDefaults, ns_string,
 };
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
+use crate::access::Access;
 use crate::export::{Format, Paper};
-use crate::look::Card;
+use crate::hotkeys::{ENTIRE_PAGE, SELECTION, VISIBLE_PART};
+use crate::look::{self, Card};
 use crate::permissions::{activate, show_error};
-use crate::sheet::{INNER, Sheet, add_right, button};
+use crate::sheet::{GAP, MARGIN, Rows, WIDTH, button, card, heading};
+use crate::threads::later;
 
 /// What happens to a finished capture.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -136,8 +142,15 @@ fn set_open_at_login(on: bool) -> Result<(), String> {
     Ok(())
 }
 
-pub struct Controls {
+struct Controls {
     window: Retained<NSWindow>,
+    /// Everything in the window.
+    page: Retained<Card>,
+    access: Retained<Access>,
+    /// The cards below the permissions.
+    cards: [Retained<Card>; 2],
+    /// The permissions are being checked every second.
+    watching: Cell<bool>,
     after: Retained<NSPopUpButton>,
     format: Retained<NSPopUpButton>,
     folder: Retained<NSTextField>,
@@ -202,13 +215,38 @@ thread_local! {
     static WINDOW: OnceCell<Retained<Controller>> = const { OnceCell::new() };
 }
 
-/// Opens the settings window.
+/// Opens the settings window. The permissions are at the top, so this is also where to go when one
+/// is missing.
 pub fn show(mtm: MainThreadMarker) {
     let controller = WINDOW.with(|w| w.get_or_init(|| Controller::new(mtm)).clone());
     // Can be changed in System Settings too.
     set_on(&controller.controls().login, opens_at_login());
+    if controller.controls().access.refresh() {
+        controller.lay_out();
+    }
     activate(mtm);
     controller.controls().window.makeKeyAndOrderFront(None);
+    keep_watching();
+}
+
+/// Opens the window on the very first start, for the permissions.
+pub fn show_once(mtm: MainThreadMarker) {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    let key = ns_string!("welcomed");
+    if !defaults.boolForKey(key) {
+        defaults.setBool_forKey(true, key);
+        show(mtm);
+    }
+}
+
+/// Keeps the permissions up to date while the window is open. Call it after bringing the window
+/// back.
+pub fn keep_watching() {
+    if let Some(controller) = WINDOW.with(|w| w.get().cloned())
+        && !controller.controls().watching.get()
+    {
+        controller.watch();
+    }
 }
 
 /// The settings window, if it was ever opened.
@@ -228,49 +266,12 @@ fn set_on(button: &NSSwitch, on: bool) {
     });
 }
 
-/// Heights of a row with an explanation and of one without.
-const TALL: f64 = 62.0;
-const SHORT: f64 = 46.0;
-
-/// Fills a card with rows from the top down, with a line between them.
-struct Rows<'a> {
-    sheet: &'a Sheet,
-    card: Retained<Card>,
-    y: f64,
-}
-
-impl Rows<'_> {
-    /// Adds a row and returns its explanation.
-    fn add(&mut self, name: &str, about: &str, control: &NSView) -> Retained<NSTextField> {
-        let height = if about.is_empty() { SHORT } else { TALL };
-        if self.y > 0.0 {
-            let mtm = control.mtm();
-            let line = CGSize::new(INNER - 32.0, 1.0);
-            self.card.add(
-                &Card::new(mtm, line, &NSColor::separatorColor(), 0.0),
-                16.0,
-                self.y,
-            );
-        }
-        let about = self.sheet.name(&self.card, self.y, name, about);
-        add_right(&self.card, control, self.y + height / 2.0);
-        self.y += height;
-        about
-    }
-}
-
 impl Controller {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(OnceCell::new());
         // SAFETY: the designated initializer of NSObject.
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         let settings = Settings::load();
-        let mut sheet = Sheet::new(
-            mtm,
-            "Settings",
-            "Choose what happens to a finished capture, and how windows and pages are captured. \
-             Changes apply right away.",
-        );
 
         let after = this.popup(
             &After::ALL.map(|c| c.1),
@@ -279,15 +280,11 @@ impl Controller {
         let format = this.popup(&["PNG", "PDF"], settings.save_pdf as isize);
         let choose = button(mtm, "Choose…", &this, sel!(chooseFolder:));
         let paper = this.popup(&PAPERS.map(|c| c.1), position(&PAPERS, settings.paper));
-        let card = sheet.card(2.0 * TALL + 2.0 * SHORT);
-        let mut rows = Rows {
-            sheet: &sheet,
-            card,
-            y: 0.0,
-        };
+        let captures = card(mtm, 2, 2);
+        let mut rows = Rows::new(captures.clone());
         rows.add(
             "After a capture",
-            "Copying or saving skips the preview.",
+            "Problems always open the preview.",
             &after,
         );
         // The path is filled in below.
@@ -301,15 +298,11 @@ impl Controller {
         let only_page = this.switch(settings.only_page, changed);
         let slow_pages = this.switch(settings.slow_pages, changed);
         let login = this.switch(false, sel!(loginChanged:));
-        let card = sheet.card(2.0 * TALL + SHORT);
-        let mut rows = Rows {
-            sheet: &sheet,
-            card,
-            y: 0.0,
-        };
+        let options = card(mtm, 2, 2);
+        let mut rows = Rows::new(options.clone());
         rows.add(
             "Hide browser tabs and toolbar",
-            "For Capture Visible Part. Needs Accessibility.",
+            "When you capture a window. Needs Accessibility.",
             &only_page,
         );
         rows.add(
@@ -318,18 +311,62 @@ impl Controller {
             &slow_pages,
         );
         rows.add("Open at login", "", &login);
+        let keys = [
+            (&ENTIRE_PAGE, "Page"),
+            (&VISIBLE_PART, "Window"),
+            (&SELECTION, "Selection"),
+        ];
+        let keys = keys.map(|(shortcut, name)| format!("⇧⌘{} {name}", shortcut.key));
+        let quiet = NSColor::secondaryLabelColor();
+        let keys = look::label(mtm, &keys.join("    "), 13.0, look::regular(), &quiet);
+        rows.add("Shortcuts", "", &keys);
 
-        sheet.space(10.0);
-        let note = sheet.paragraph(
-            "If part of a capture may be wrong, the preview always opens to tell you.",
-            12.0,
-            INNER - 130.0,
+        // SAFETY: the designated initializer, called once on a new object. We own the window
+        // through `Retained`, so AppKit must not release it as well.
+        let window = unsafe {
+            let window = NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                CGRect::new(CGPoint::ZERO, CGSize::new(WIDTH, 100.0)),
+                NSWindowStyleMask::Titled
+                    | NSWindowStyleMask::Closable
+                    | NSWindowStyleMask::FullSizeContentView,
+                NSBackingStoreType::Buffered,
+                false,
+            );
+            window.setReleasedWhenClosed(false);
+            window
+        };
+        window.setTitle(ns_string!("Jhotpot Settings"));
+        window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+        window.setTitlebarAppearsTransparent(true);
+
+        let page = Card::new(mtm, CGSize::ZERO, &NSColor::windowBackgroundColor(), 0.0);
+        let heading = heading(
+            mtm,
+            "Settings",
+            "Choose how Jhotpot takes pictures and what happens to them. Everything stays on \
+             this Mac: Jhotpot never uses the network.",
         );
-        sheet.add(&note, 0.0);
-        sheet.space(34.0);
-        let window = sheet.into_window("Jhotpot Settings");
+        page.add(&heading, MARGIN, 0.0);
+        let access = Access::new(mtm);
+        page.add(access.card(), MARGIN, heading.frame().size.height);
+        page.addSubview(&captures);
+        page.addSubview(&options);
+        // Only scrolls on a small screen.
+        let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), CGRect::ZERO);
+        scroll.setAutomaticallyAdjustsContentInsets(false);
+        scroll.setHasVerticalScroller(true);
+        scroll.setAutohidesScrollers(true);
+        scroll.setDrawsBackground(false);
+        scroll.setDocumentView(Some(&page));
+        window.setContentView(Some(&scroll));
+
         let _ = this.ivars().set(Controls {
             window,
+            page,
+            access,
+            cards: [captures, options],
+            watching: Cell::new(false),
             after,
             format,
             folder,
@@ -341,7 +378,51 @@ impl Controller {
         });
         this.show_folder(&settings);
         this.enable_what_counts();
+        this.lay_out();
+        this.controls().window.center();
         this
+    }
+
+    /// Places everything below the permissions, whose height depends on what is missing, and makes
+    /// the window fit. Its upper edge stays where it is.
+    fn lay_out(&self) {
+        let Controls {
+            window,
+            page,
+            access,
+            cards,
+            ..
+        } = self.controls();
+        let mut y = access.card().frame().max().y + GAP;
+        for card in cards {
+            card.setFrameOrigin(CGPoint::new(MARGIN, y));
+            y += card.frame().size.height + GAP;
+        }
+        let height = y - GAP + MARGIN;
+        page.setFrameSize(CGSize::new(WIDTH, height));
+        let screen = window.screen().or(NSScreen::mainScreen(self.mtm()));
+        let space = screen.map_or(height, |s| s.visibleFrame().size.height - 20.0);
+        let old = window.frame();
+        let size = CGSize::new(WIDTH, height.min(space));
+        // The content goes up to the upper edge of the window, so the sizes are the same.
+        let origin = CGPoint::new(old.origin.x, old.max().y - size.height);
+        window.setFrame_display(CGRect::new(origin, size), true);
+        page.scrollPoint(CGPoint::ZERO);
+    }
+
+    /// Looks at the permissions once a second while the window is open, because macOS does not tell
+    /// when they change.
+    fn watch(&self) {
+        let controls = self.controls();
+        if !controls.window.isVisible() {
+            return controls.watching.set(false);
+        }
+        controls.watching.set(true);
+        if controls.access.refresh() {
+            self.lay_out();
+        }
+        let this = MainThreadBound::new(self.retain(), self.mtm());
+        later(Duration::from_secs(1), move |mtm| this.get(mtm).watch());
     }
 
     fn popup(&self, choices: &[&str], selected: isize) -> Retained<NSPopUpButton> {
