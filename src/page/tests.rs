@@ -118,7 +118,8 @@ impl FakeView {
             Err(CaptureError::NotPermitted) => panic!("not permitted"),
         };
         let frame = Arc::try_unwrap(shot.frame).ok().unwrap();
-        (frame, shot.note.unwrap_or_default())
+        let note = shot.note.or(shot.remark.map(String::from));
+        (frame, note.unwrap_or_default())
     }
 }
 

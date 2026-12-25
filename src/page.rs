@@ -440,9 +440,8 @@ fn join_page(
     let mut messages: Vec<&str> = problem.into_iter().collect();
     if stopped() {
         messages.push("Stopped before the end of the page.");
-    } else if !moved && problem.is_none() {
-        messages.push("The area did not scroll, so this is only what was visible.");
     }
+    let fits = !moved && problem.is_none() && !stopped();
     if notes.fixed_side {
         messages.push("Something beside the content did not scroll and may look repeated or cut.");
     }
@@ -454,6 +453,7 @@ fn join_page(
         frame: Arc::new(frame),
         scale,
         note,
+        remark: fits.then_some("the page did not scroll"),
         map: Some(map),
     }))
 }

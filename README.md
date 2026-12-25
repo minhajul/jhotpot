@@ -59,7 +59,7 @@ what you have. If Jhotpot cannot find the part that scrolls, it asks you to drag
 | Close       | Esc                | Deselects a mark and puts the tool away first           |
 
 Pinch to zoom. A long page has a map on the right: click or drag in it to go somewhere. A yellow strip
-at the top tells you if something may be wrong with the picture.
+at the top warns you if part of the picture may be missing or wrong.
 
 ## Draw
 

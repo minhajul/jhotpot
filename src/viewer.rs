@@ -3,15 +3,15 @@
 use std::sync::Arc;
 
 use objc2::rc::Retained;
-use objc2::runtime::NSObjectProtocol;
+use objc2::runtime::{AnyObject, NSObjectProtocol};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSClipView, NSColor, NSCompositingOperation, NSEvent,
+    NSAutoresizingMaskOptions, NSButton, NSClipView, NSColor, NSCompositingOperation, NSEvent,
     NSRectFillUsingOperation, NSScrollView, NSTextField, NSView, NSViewBoundsDidChangeNotification,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGRectIntersection;
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSString};
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSString, ns_string};
 
 use crate::drawing::{PictureView, draw_frame};
 use crate::look::{self, Card, paint_sheet};
@@ -212,20 +212,40 @@ impl MapView {
     }
 }
 
-/// A yellow strip with something the user should know about the picture.
-pub fn banner(mtm: MainThreadMarker, note: &str, width: f64) -> Retained<Card> {
+/// A yellow strip with a warning about the picture. Its button sends `closeBanner:` to `target`.
+pub fn banner(mtm: MainThreadMarker, note: &str, width: f64, target: &AnyObject) -> Retained<Card> {
     const MARGIN: f64 = 16.0;
+    const BUTTON: f64 = 20.0;
     let ink = look::color(look::INK, 1.0);
     let label = NSTextField::wrappingLabelWithString(&NSString::from_str(note), mtm);
     label.setTextColor(Some(&ink));
     label.setSelectable(false);
-    let space = CGSize::new(width - 2.0 * MARGIN, 200.0);
+    let space = CGSize::new(width - 3.0 * MARGIN - BUTTON, 200.0);
     let size = CGSize::new(space.width, label.sizeThatFits(space).height);
     label.setFrameSize(size);
     label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
     let strip = CGSize::new(width, size.height + 16.0);
     let card = Card::new(mtm, strip, &look::color(look::YELLOW, 1.0), 0.0);
     card.add(&label, MARGIN, 8.0);
+    // SAFETY: the preview implements the action and outlives its window.
+    let close = unsafe {
+        NSButton::buttonWithImage_target_action(
+            &look::symbol("xmark", "Dismiss"),
+            Some(target),
+            Some(sel!(closeBanner:)),
+            mtm,
+        )
+    };
+    close.setBordered(false);
+    close.setContentTintColor(Some(&ink));
+    close.setToolTip(Some(ns_string!("Dismiss")));
+    close.setFrameSize(CGSize::new(BUTTON, BUTTON));
+    close.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+    card.add(
+        &close,
+        width - MARGIN - BUTTON,
+        (strip.height - BUTTON) / 2.0,
+    );
     card.setAutoresizingMask(
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
     );

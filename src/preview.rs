@@ -201,6 +201,25 @@ define_class!(
             }
         }
 
+        #[unsafe(method(closeBanner:))]
+        fn close_banner(&self, button: &NSButton) {
+            // SAFETY: called on the main thread; the views are retained while in use.
+            let banner = unsafe { button.superview() };
+            let (Some(banner), Some(content)) = (banner, self.ivars().window.contentView()) else {
+                return;
+            };
+            // What ended below the strip now goes up to the toolbar.
+            let bottom = banner.frame().min().y;
+            banner.removeFromSuperview();
+            for view in content.subviews().iter() {
+                let mut frame = view.frame();
+                if (frame.max().y - bottom).abs() < 1.0 {
+                    frame.size.height = content.bounds().size.height - frame.origin.y;
+                    view.setFrame(frame);
+                }
+            }
+        }
+
         #[unsafe(method(undoMark:))]
         fn undo_mark(&self, _: Option<&AnyObject>) {
             self.ivars().picture.undo();
@@ -272,6 +291,7 @@ impl Preview {
             frame,
             scale,
             note,
+            remark,
             map,
         } = shot;
         let picture_size = CGSize::new(frame.width as f64 / scale, frame.height as f64 / scale);
@@ -388,7 +408,7 @@ impl Preview {
             let space = content.bounds().size;
             let mut height = space.height;
             if let Some(note) = note {
-                let banner = banner(mtm, &note, space.width);
+                let banner = banner(mtm, &note, space.width, &this);
                 height -= banner.frame().size.height;
                 banner.setFrameOrigin(CGPoint::new(0.0, height));
                 content.addSubview(&banner);
@@ -408,7 +428,7 @@ impl Preview {
             styles.setHidden(true);
             content.addSubview(&styles);
         }
-        this.set_status("");
+        this.set_status(remark.unwrap_or_default());
         window.makeFirstResponder(Some(&picture));
         window.center();
         this

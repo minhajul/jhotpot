@@ -42,7 +42,10 @@ impl From<&str> for CaptureError {
 pub struct Shot {
     pub frame: Arc<Frame>,
     pub scale: f64,
+    /// A warning that part of the picture may be missing or wrong.
     pub note: Option<String>,
+    /// Something good to know about a picture that is fine. A few words.
+    pub remark: Option<&'static str>,
     /// A small version of a tall capture, to find the way in it.
     pub map: Option<Arc<Frame>>,
 }
@@ -240,6 +243,7 @@ impl Camera {
             frame: Arc::new(self.take(None)?),
             scale: self.scale,
             note: None,
+            remark: None,
             map: None,
         })
     }

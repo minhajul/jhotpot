@@ -323,7 +323,7 @@ fn active_window(mtm: MainThreadMarker) -> Option<Window> {
     window
 }
 
-const NO_PAGE: &str = "The browser did not say where the web page is, so this is the whole window.";
+const NO_PAGE: &str = "whole window, because the page was not found";
 
 fn capture_visible(mtm: MainThreadMarker) {
     let Some(window) = active_window(mtm) else {
@@ -347,7 +347,7 @@ fn capture_visible(mtm: MainThreadMarker) {
                         let cropped = shot.frame.crop(p.x, p.y, p.width, p.height);
                         shot.frame = Arc::new(cropped);
                     }
-                    None => shot.note = Some(NO_PAGE.into()),
+                    None => shot.remark = Some(NO_PAGE),
                 }
             }
             Ok(shot)
@@ -477,8 +477,9 @@ fn finish(mtm: MainThreadMarker, result: Result<Option<Shot>, CaptureError>) {
 /// Does what the user chose for finished captures.
 fn deliver(mtm: MainThreadMarker, mut shot: Shot) {
     let settings = Settings::load();
-    // Never keep a problem with the capture to ourselves.
-    if settings.after == After::Preview || shot.note.is_some() {
+    // Do not copy or save something else than what was asked for without a word.
+    let as_expected = shot.note.is_none() && shot.remark.is_none();
+    if settings.after == After::Preview || !as_expected {
         return preview::show(mtm, shot);
     }
     let work = Work::start();
