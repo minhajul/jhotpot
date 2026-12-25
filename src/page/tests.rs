@@ -80,6 +80,8 @@ struct FakeView {
     /// Rows by which the end of the page bounces, and for how many pictures it still does.
     bounce: usize,
     bouncing: usize,
+    /// Shows a scrollbar over the page while it scrolls.
+    scrollbar: bool,
 }
 
 impl FakeView {
@@ -104,6 +106,7 @@ impl FakeView {
             pauses: Cell::new(0),
             bounce: 0,
             bouncing: 0,
+            scrollbar: false,
         }
     }
 
@@ -166,6 +169,11 @@ impl View for Stoppable<'_> {
         if v.animated > 0 {
             let value = (v.pictures * 67 % 200) as u8;
             fill(&mut data, 100, VIEW / 2, 120, v.animated, value);
+        }
+        if v.scrollbar && v.scrolls > 0 {
+            let length = VIEW * VIEW * W * 4 / v.page.len();
+            let y = v.top * (VIEW - length) / v.last_top().max(1);
+            fill(&mut data, W - 9, y, 7, length, 125);
         }
         Ok(Frame {
             width: W,
@@ -349,4 +357,14 @@ fn a_long_blank_part_does_not_end_the_page_silently() {
             assert_shows(&frame, &all, 0..700);
         }
     }
+}
+
+#[test]
+fn no_scrollbar_in_the_picture() {
+    let mut view = FakeView::new(page(2100));
+    view.scrollbar = true;
+    let page = view.page.clone();
+    let (frame, note) = view.run();
+    assert_eq!((frame.height, note.as_str()), (2100, ""));
+    assert!(frame.data == page);
 }

@@ -14,6 +14,7 @@ use objc2_core_graphics::{
 };
 
 use crate::capture::{Camera, CaptureError, PixelRect, Shot};
+use crate::scrollbar;
 use crate::stitch::{Frame, Step, Stitcher, changed_share};
 use crate::target::{self, Window};
 use crate::thumbnail::Thumbnail;
@@ -306,7 +307,7 @@ fn settled(
     let mut last: Option<Frame> = None;
     loop {
         sleep(pace.poll);
-        let now = view.take()?;
+        let mut now = view.take()?;
         let change = |other: &Frame| changed_share(other, &now, scrollbar);
         let time = start.elapsed();
         let reacted = time > pace.react || before.is_none_or(|b| change(b) > SAME);
@@ -317,6 +318,7 @@ fn settled(
         let steady = changed <= SAME && last_change.elapsed() >= pace.quiet;
         let restless = changed <= RESTLESS && time > pace.restless;
         if reacted && (steady || restless) || time > pace.give_up || stop.load(Ordering::Relaxed) {
+            scrollbar::hide(&mut now, scrollbar);
             return Ok(Rc::new(now));
         }
         last = Some(now);

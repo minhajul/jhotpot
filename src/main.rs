@@ -16,6 +16,7 @@ mod overlay;
 mod page;
 mod permissions;
 mod preview;
+mod scrollbar;
 mod settings;
 mod sheet;
 mod stack;

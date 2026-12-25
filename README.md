@@ -160,7 +160,8 @@ SIGN_IDENTITY="Name of your certificate" ./build.sh
   joined at the wrong one without a warning.
 - Scrolling is vertical only and stops at 40,000 pixels. A picture that tall can briefly use over 1 GB
   of memory.
-- Scrollbars that are visible during the capture are in the picture.
+- The scrollbar that macOS shows while scrolling is removed. It can stay in the picture where it lies on
+  something colourful, or if your Mac is set to always show scrollbars.
 - The pointer moves briefly for every scroll and is put back afterwards.
 - The captures window shows the newest 500 captures.
 - Texts that you draw have a single line.
