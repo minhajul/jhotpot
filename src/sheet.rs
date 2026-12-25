@@ -22,17 +22,19 @@ pub const INNER: f64 = WIDTH - 2.0 * MARGIN;
 pub const TALL: f64 = 62.0;
 pub const SHORT: f64 = 46.0;
 
-/// The symbol, a title and an introduction. Its height is where the first card goes.
+/// The symbol with a title beside it, and an introduction below. Its height is where the first card goes.
 pub fn heading(mtm: MainThreadMarker, title: &str, intro: &str) -> Retained<Card> {
     let logo = NSImageView::imageViewWithImage(&look::logo(), mtm);
     logo.setFrameSize(CGSize::new(56.0, 56.0));
     let title = look::label(mtm, title, 22.0, look::bold(), &NSColor::labelColor());
     let intro = paragraph(mtm, intro, 13.0, INNER);
-    let height = 148.0 + intro.frame().size.height + 20.0;
+    let height = 112.0 + intro.frame().size.height + 20.0;
     let heading = Card::new(mtm, CGSize::new(INNER, height), &NSColor::clearColor(), 0.0);
     heading.add(&logo, 0.0, 44.0);
-    heading.add(&title, 0.0, 114.0);
-    heading.add(&intro, 0.0, 148.0);
+    // In the middle of the symbol.
+    let middle = 44.0 + logo.frame().size.height / 2.0;
+    heading.add(&title, 66.0, middle - title.frame().size.height / 2.0);
+    heading.add(&intro, 0.0, 112.0);
     heading
 }
 

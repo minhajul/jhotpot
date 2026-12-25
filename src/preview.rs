@@ -955,7 +955,12 @@ impl Preview {
         self.fade_to(&document.view, old.as_ref().map(|old| &*old.view));
         document.picture.deselect();
         document.picture.set_style(self.style());
-        let tool = ivars.tools.selectedSegment().max(0) as usize;
+        let mut tool = ivars.tools.selectedSegment().max(0) as usize;
+        if TOOLS[tool].2 == Mode::Crop && old.is_some_and(|old| old.id != document.id) {
+            // Cropping is for one picture. Its frame would be a surprise on the next one.
+            tool = 0;
+            ivars.tools.setSelectedSegment(0);
+        }
         document.picture.set_mode(TOOLS[tool].2);
         self.set_status(document.remark);
         self.update_toolbar();
