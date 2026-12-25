@@ -80,7 +80,8 @@ the Finder or to move it to the Trash. **Drag a card** into a folder, a mail or 
 - **Drawing on a saved capture makes a copy.** The original stays as it is. If you hide something, it is
   still visible in the original, so Jhotpot offers to move that to the Trash.
 - **Dragging gives away what you see,** with your drawing and crop, also before you save. For that,
-  Jhotpot writes a temporary file, and removes it when it is an hour old or at the next start.
+  Jhotpot writes a temporary file. It removes old ones at the next start, or at the next drag after an
+  hour.
 - **A new capture is “Not saved”** until you save it, and gone when you close the window. Jhotpot asks
   first if there are several, or if you have drawn on one.
 
