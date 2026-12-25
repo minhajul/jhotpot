@@ -8,18 +8,21 @@ use objc2::runtime::{NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSBezierPath, NSColor, NSControl, NSControlTextEditingDelegate, NSCursor, NSEvent,
-    NSEventModifierFlags, NSFont, NSGraphicsContext, NSTextField, NSTextFieldDelegate, NSTextView,
-    NSView,
+    NSEventModifierFlags, NSFont, NSFrameRectWithWidth, NSGraphicsContext, NSRectFill, NSTextField,
+    NSTextFieldDelegate, NSTextView, NSView, NSWindingRule,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    CGContext, CGImage, CGRectContainsPoint, CGRectInset, CGRectIntersectsRect, CGRectUnion,
+    CGContext, CGImage, CGRectContainsPoint, CGRectInset, CGRectIntersection, CGRectIntersectsRect,
+    CGRectUnion,
 };
 use objc2_foundation::{NSNotification, NSUndoManager, ns_string};
 
-use crate::capture::to_image;
+use crate::capture::{PixelRect, to_image};
+use crate::crop::{self, Grab};
+use crate::hotkeys::DELETE_KEYS;
 use crate::look::{self, color};
-use crate::marks::{Before, Drawing, Mark, Style, TOOL_KEYS, Tool, constrain};
+use crate::marks::{Before, Drawing, Mark, Style, Tool, Version, constrain};
 use crate::stitch::Frame;
 
 /// Draws a whole picture into a view with its origin at the top left.
@@ -43,8 +46,46 @@ fn draw_image(image: &CGImage, rect: CGRect) {
     CGContext::restore_g_state(context);
 }
 
+/// For edges that move sideways, and up and down.
+#[expect(deprecated, reason = "what replaces them needs macOS 15")]
+fn resize_cursors() -> (Retained<NSCursor>, Retained<NSCursor>) {
+    (
+        NSCursor::resizeLeftRightCursor(),
+        NSCursor::resizeUpDownCursor(),
+    )
+}
+
+/// What the pointer is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Selecting and moving marks.
+    Select,
+    Draw(Tool),
+    Crop,
+}
+
+/// The tools in the order of the toolbar: key, symbol and name. The first one puts the others away.
+pub const TOOLS: [(char, &str, &str, Mode); 7] = [
+    ('v', "cursorarrow", "Select and move", Mode::Select),
+    ('a', "arrow.up.right", "Arrow", Mode::Draw(Tool::Arrow)),
+    ('r', "rectangle", "Rectangle", Mode::Draw(Tool::Rectangle)),
+    ('p', "scribble", "Pen", Mode::Draw(Tool::Pen)),
+    ('t', "textformat", "Text", Mode::Draw(Tool::Text)),
+    ('h', "rectangle.fill", "Hide", Mode::Draw(Tool::Hide)),
+    ('c', "crop", "Crop", Mode::Crop),
+];
+
+/// How near to an edge of the crop it can be taken, in points on screen.
+const EDGE: f64 = 9.0;
+
 /// What the pointer is doing while its button is down.
 enum Drag {
+    Crop {
+        grab: Grab,
+        /// The area from before, and the one as it is now.
+        before: CGRect,
+        now: CGRect,
+    },
     New(Mark),
     /// Moves the selected mark, or one of its handles.
     Change {
@@ -66,7 +107,7 @@ struct Typing {
 pub struct PictureIvars {
     frame: Arc<Frame>,
     scale: f64,
-    tool: Cell<Option<Tool>>,
+    mode: Cell<Mode>,
     /// For new marks.
     style: Cell<Style>,
     drawing: RefCell<Drawing>,
@@ -80,10 +121,12 @@ pub fn choose_tool(view: &NSView, event: &NSEvent) -> bool {
     let shortcut = NSEventModifierFlags::Command
         | NSEventModifierFlags::Control
         | NSEventModifierFlags::Option;
+    // Dead keys have no character yet, which is fine here.
     let key = event.charactersIgnoringModifiers();
-    // Dead keys have no character yet.
-    let key =
-        key.filter(|key| !key.is_empty() && TOOL_KEYS.contains(&key.to_string().to_lowercase()));
+    let key = key.filter(|key| {
+        let key = key.to_string().to_lowercase();
+        key == "\u{1b}" || TOOLS.iter().any(|tool| key.starts_with(tool.0))
+    });
     // SAFETY: the action takes an object, and the key is a string.
     !event.modifierFlags().intersects(shortcut)
         && key.is_some_and(|key| unsafe {
@@ -150,6 +193,7 @@ define_class!(
             if let Some(Drag::New(mark)) = &*ivars.drag.borrow() {
                 mark.paint();
             }
+            self.paint_crop();
             if edited.is_none() && let Some(mark) = drawing.selected_mark() {
                 self.paint_selection(mark);
             }
@@ -157,12 +201,26 @@ define_class!(
 
         #[unsafe(method(resetCursorRects))]
         fn reset_cursor_rects(&self) {
-            let cursor = match self.ivars().tool.get() {
-                Some(Tool::Text) => NSCursor::IBeamCursor(),
-                Some(_) => NSCursor::crosshairCursor(),
-                None => {
+            let visible = self.visibleRect();
+            let cursor = match self.ivars().mode.get() {
+                Mode::Draw(Tool::Text) => NSCursor::IBeamCursor(),
+                Mode::Draw(_) => NSCursor::crosshairCursor(),
+                Mode::Crop => {
+                    let (area, reach) = (self.crop_area(), EDGE * self.screen_point());
+                    let (min, size) = (area.min(), area.size);
+                    let edge = |x: f64, y: f64, width: f64, height: f64, cursor: &NSCursor| {
+                        let line = CGRect::new(CGPoint::new(x, y), CGSize::new(width, height));
+                        self.addCursorRect_cursor(CGRectInset(line, -reach, -reach), cursor);
+                    };
+                    let (across, along) = resize_cursors();
+                    edge(min.x, min.y, 0.0, size.height, &across);
+                    edge(area.max().x, min.y, 0.0, size.height, &across);
+                    edge(min.x, min.y, size.width, 0.0, &along);
+                    edge(min.x, area.max().y, size.width, 0.0, &along);
+                    NSCursor::crosshairCursor()
+                }
+                Mode::Select => {
                     // Marks can be moved.
-                    let visible = self.visibleRect();
                     for mark in self.ivars().drawing.borrow().marks() {
                         if CGRectIntersectsRect(mark.bounds(), visible) {
                             self.addCursorRect_cursor(mark.bounds(), &NSCursor::openHandCursor());
@@ -171,7 +229,7 @@ define_class!(
                     return;
                 }
             };
-            self.addCursorRect_cursor(self.visibleRect(), &cursor);
+            self.addCursorRect_cursor(visible, &cursor);
         }
 
         #[unsafe(method(keyDown:))]
@@ -183,7 +241,7 @@ define_class!(
                 // SAFETY: the method of the superclass, with the same argument.
                 return unsafe { msg_send![super(self), keyDown: event] };
             }
-            if self.key_for_selection(event) {
+            if self.key_for_selection(event) || self.key_for_crop(event) {
                 return;
             }
             // The rest scrolls.
@@ -203,7 +261,19 @@ define_class!(
             let (p, slack) = (self.location(event), 6.0 * self.screen_point());
             // Holding Cmd is a short cut to selecting and moving.
             let command = event.modifierFlags().contains(NSEventModifierFlags::Command);
-            let tool = ivars.tool.get().filter(|_| !command);
+            let mode = if command { Mode::Select } else { ivars.mode.get() };
+            let tool = match mode {
+                Mode::Select => None,
+                Mode::Draw(tool) => Some(tool),
+                Mode::Crop => {
+                    let before = self.crop_area();
+                    let reach = EDGE * self.screen_point();
+                    let grab = crop::edges_at(before, p, reach).unwrap_or(Grab::New(p));
+                    let now = before;
+                    ivars.drag.replace(Some(Drag::Crop { grab, before, now }));
+                    return;
+                }
+            };
 
             // First the handles of what is selected.
             let handle = ivars.drawing.borrow().selected_mark().and_then(|mark| {
@@ -249,11 +319,15 @@ define_class!(
             let shift = event.modifierFlags().contains(NSEventModifierFlags::Shift);
             let changed = match &mut *ivars.drag.borrow_mut() {
                 None => return,
+                Some(Drag::Crop { grab, before, now }) => {
+                    let old = std::mem::replace(now, crop::drag(*before, *grab, p, shift));
+                    crop::moved(old, *now, 12.0 * self.screen_point())
+                }
                 Some(Drag::New(mark)) => {
                     let before = mark.bounds();
                     let start = mark.origin();
                     mark.drag_to(if shift { constrain(mark.tool, start, p) } else { p });
-                    CGRectUnion(before, mark.bounds())
+                    vec![CGRectUnion(before, mark.bounds())]
                 }
                 Some(Drag::Change { handle, last, moved, .. }) => {
                     let mut drawing = ivars.drawing.borrow_mut();
@@ -266,10 +340,10 @@ define_class!(
                     }
                     *last = p;
                     *moved = true;
-                    CGRectUnion(before, self.selection_bounds(mark))
+                    vec![CGRectUnion(before, self.selection_bounds(mark))]
                 }
             };
-            self.setNeedsDisplayInRect(changed);
+            changed.into_iter().for_each(|rect| self.setNeedsDisplayInRect(rect));
             let pointer = self.convertPoint_fromView(event.locationInWindow(), None);
             if !CGRectContainsPoint(self.visibleRect(), pointer) {
                 self.autoscroll(event);
@@ -280,6 +354,13 @@ define_class!(
         fn mouse_up(&self, _: &NSEvent) {
             let drag = self.ivars().drag.take();
             match drag {
+                Some(Drag::Crop { now, .. }) => {
+                    // Too small to have been meant.
+                    if now.size.width >= 3.0 && now.size.height >= 3.0 {
+                        self.set_crop(now);
+                    }
+                    self.changed();
+                }
                 Some(Drag::New(mark)) => {
                     self.setNeedsDisplayInRect(self.selection_bounds(&mark));
                     if !mark.is_accidental() {
@@ -308,7 +389,7 @@ impl PictureView {
         let this = Self::alloc(mtm).set_ivars(PictureIvars {
             frame,
             scale,
-            tool: Cell::new(None),
+            mode: Cell::new(Mode::Select),
             style: Cell::new(style),
             drawing: RefCell::default(),
             drag: RefCell::default(),
@@ -369,6 +450,72 @@ impl PictureView {
         }
     }
 
+    /// The part of the picture that is kept, in points.
+    fn crop_area(&self) -> CGRect {
+        let ivars = self.ivars();
+        if let Some(Drag::Crop { now, .. }) = &*ivars.drag.borrow() {
+            return *now;
+        }
+        let crop = ivars.drawing.borrow().version().crop;
+        crop.map_or(self.bounds(), |crop| crop.to_points(ivars.scale))
+    }
+
+    fn set_crop(&self, area: CGRect) {
+        let PictureIvars { frame, scale, .. } = self.ivars();
+        let crop = PixelRect::nearest(area, *scale, frame.width, frame.height);
+        let all = (crop.width, crop.height) == (frame.width, frame.height);
+        let mut drawing = self.ivars().drawing.borrow_mut();
+        drawing.set_crop((!all).then_some(crop));
+    }
+
+    /// Makes everything darker that is not kept, and shows the edges while they can be moved.
+    fn paint_crop(&self) {
+        let (all, area, point) = (self.bounds(), self.crop_area(), self.screen_point());
+        let shade = NSBezierPath::bezierPathWithRect(all);
+        shade.appendBezierPathWithRect(CGRectIntersection(area, all));
+        shade.setWindingRule(NSWindingRule::EvenOdd);
+        look::color(look::INK, 0.62).set();
+        shade.fill();
+        if !self.is_cropping() {
+            return;
+        }
+        let edge = |color, inset: f64, width: f64| {
+            look::color(color, 1.0).set();
+            NSFrameRectWithWidth(
+                CGRectInset(area, inset * point, inset * point),
+                width * point,
+            );
+        };
+        // Yellow on black can be seen on every page.
+        edge(look::INK, 0.0, 3.0);
+        edge(look::YELLOW, 0.75, 1.5);
+        // Inside, so that all of the corners can be seen at the edge of the picture.
+        let (min, max, side) = (area.min(), area.max(), 10.0 * point);
+        for x in [min.x, max.x - side] {
+            for y in [min.y, max.y - side] {
+                NSRectFill(CGRect::new(CGPoint::new(x, y), CGSize::new(side, side)));
+            }
+        }
+    }
+
+    /// While cropping, Return is done with it.
+    fn key_for_crop(&self, event: &NSEvent) -> bool {
+        // SAFETY: the action takes a string.
+        matches!(event.keyCode(), 36 | 76)
+            && self.is_cropping()
+            && unsafe { self.tryToPerform_with(sel!(chooseToolWithKey:), Some(ns_string!("v"))) }
+    }
+
+    /// Returns whether there was something to go back from.
+    fn remove_crop(&self) -> bool {
+        let cropped = self.ivars().drawing.borrow().version().crop.is_some();
+        if cropped {
+            self.ivars().drawing.borrow_mut().set_crop(None);
+            self.changed();
+        }
+        cropped
+    }
+
     /// Everything that is drawn for a mark when it is selected.
     fn selection_bounds(&self, mark: &Mark) -> CGRect {
         let margin = -8.0 * self.screen_point();
@@ -419,8 +566,11 @@ impl PictureView {
         }));
     }
 
-    /// Delete removes the selected mark and the arrow keys move it, with Shift by more.
+    /// Delete removes the selected mark or the crop. The arrow keys move the mark, with Shift by more.
     fn key_for_selection(&self, event: &NSEvent) -> bool {
+        if DELETE_KEYS.contains(&event.keyCode().into()) {
+            return self.remove_selection();
+        }
         let ivars = self.ivars();
         let Some(index) = ivars.drawing.borrow().selected() else {
             return false;
@@ -428,7 +578,6 @@ impl PictureView {
         let shift = event.modifierFlags().contains(NSEventModifierFlags::Shift);
         let step = if shift { 10.0 } else { 1.0 };
         let (dx, dy) = match event.keyCode() {
-            51 | 117 => return self.remove_selection(),
             123 => (-step, 0.0),
             124 => (step, 0.0),
             125 => (0.0, step),
@@ -442,22 +591,21 @@ impl PictureView {
         true
     }
 
-    /// Removes the selected mark. Returns whether there was one.
+    /// Removes the selected mark, or the crop while cropping. Returns whether there was one.
     pub fn remove_selection(&self) -> bool {
         let selected = self.ivars().drawing.borrow().selected();
         if let Some(index) = selected {
             self.ivars().drawing.borrow_mut().remove(index);
             self.changed();
         }
-        selected.is_some()
+        selected.is_some() || self.is_cropping() && self.remove_crop()
     }
 
-    /// `None` puts the tools away.
-    pub fn set_tool(&self, tool: Option<Tool>) {
+    pub fn set_mode(&self, mode: Mode) {
         self.finish_typing(true);
-        self.ivars().tool.set(tool);
+        self.ivars().mode.set(mode);
         // Changing the tool is also how to be done with a mark, except to go and move it.
-        if tool.is_some() {
+        if mode != Mode::Select {
             self.deselect();
         }
         self.changed();
@@ -468,7 +616,18 @@ impl PictureView {
     }
 
     pub fn has_tool(&self) -> bool {
-        self.ivars().tool.get().is_some()
+        self.ivars().mode.get() != Mode::Select
+    }
+
+    pub fn is_cropping(&self) -> bool {
+        self.ivars().mode.get() == Mode::Crop
+    }
+
+    /// Width and height in pixels of what is kept.
+    pub fn size(&self) -> (usize, usize) {
+        let PictureIvars { frame, drawing, .. } = self.ivars();
+        let crop = drawing.borrow().version().crop;
+        crop.map_or((frame.width, frame.height), |c| (c.width, c.height))
     }
 
     pub fn can_undo(&self) -> bool {
@@ -490,9 +649,10 @@ impl PictureView {
         let selected = ivars.drawing.borrow().selected_mark().cloned();
         match selected {
             Some(mark) => (mark.tool != Tool::Hide).then_some(mark.style),
-            None => (ivars.tool.get()?)
-                .ne(&Tool::Hide)
-                .then_some(ivars.style.get()),
+            None => match ivars.mode.get() {
+                Mode::Select | Mode::Crop | Mode::Draw(Tool::Hide) => None,
+                Mode::Draw(_) => Some(ivars.style.get()),
+            },
         }
     }
 
@@ -530,8 +690,8 @@ impl PictureView {
         {
             return manager.undo();
         }
-        let before = self.ivars().drawing.borrow().version();
-        if !self.finish_typing(true) || self.ivars().drawing.borrow().version() != before {
+        let before = self.ivars().drawing.borrow().version().id;
+        if !self.finish_typing(true) || self.ivars().drawing.borrow().version().id != before {
             self.ivars().drawing.borrow_mut().undo();
             self.changed();
         }
@@ -549,18 +709,10 @@ impl PictureView {
         }
     }
 
-    /// The marks to export, with their version. Text being typed is included.
-    pub fn marks(&self) -> (Vec<Mark>, usize) {
+    /// What the user has made of the picture. Ends typing, so that the text is included.
+    pub fn drawing(&self) -> Version {
         self.finish_typing(true);
-        let drawing = self.ivars().drawing.borrow();
-        (drawing.marks().to_vec(), drawing.version())
-    }
-
-    /// Whether there are marks that are not part of the export of version `exported`.
-    pub fn has_unsaved_marks(&self, exported: usize) -> bool {
-        self.finish_typing(true);
-        let drawing = self.ivars().drawing.borrow();
-        !drawing.marks().is_empty() && drawing.version() != exported
+        self.ivars().drawing.borrow().version().clone()
     }
 
     fn edit_text(&self, index: usize) {

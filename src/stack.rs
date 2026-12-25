@@ -3,21 +3,27 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{NSObjectProtocol, Sel};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::runtime::{Bool, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::{
+    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+};
 use objc2_app_kit::{
-    NSAnimatablePropertyContainer, NSAnimationContext, NSColor, NSCompositingOperation, NSEvent,
-    NSGraphicsContext, NSMenu, NSRectFillUsingOperation, NSScrollView, NSView,
+    NSAnimatablePropertyContainer, NSAnimationContext, NSColor, NSCompositingOperation,
+    NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession, NSDraggingSource,
+    NSEvent, NSGraphicsContext, NSImage, NSMenu, NSRectFillUsingOperation, NSScrollView, NSView,
     NSViewBoundsDidChangeNotification, NSViewFrameDidChangeNotification,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGRectContainsPoint, CGRectInset, CGRectIntersectsRect};
 use objc2_foundation::{
-    NSDate, NSDateFormatter, NSDateFormatterStyle, NSNotification, NSNotificationCenter,
+    NSArray, NSDate, NSDateFormatter, NSDateFormatterStyle, NSNotification, NSNotificationCenter,
+    NSURL,
 };
 
 use crate::drawing::draw_frame;
@@ -46,6 +52,8 @@ pub struct StackIvars {
     selected: Cell<Option<usize>>,
     pictures: RefCell<HashMap<usize, Arc<Frame>>>,
     dates: Retained<NSDateFormatter>,
+    /// Where a card was pressed, until it is dragged away.
+    pressed: Cell<Option<CGPoint>>,
 }
 
 define_class!(
@@ -55,10 +63,29 @@ define_class!(
     #[ivars = StackIvars]
     #[name = "JhotpotStackView"]
     /// Tells the delegate of its window with `captureChosen:` when the user chose another card, and
-    /// with `stackScrolled:` when other cards came into view.
+    /// with `stackScrolled:` when other cards came into view. With `dragCapture:` it asks for the
+    /// file of the selected card, which comes with `drag_out`, and tells with `captureDropped:`
+    /// that another app took it.
     pub struct StackView;
 
     unsafe impl NSObjectProtocol for StackView {}
+
+    // SAFETY: the signatures match the protocol.
+    unsafe impl NSDraggingSource for StackView {
+        #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
+        fn operations(&self, _: &NSDraggingSession, _: NSDraggingContext) -> NSDragOperation {
+            // Never moved: the file stays where the user has saved it.
+            NSDragOperation::Copy
+        }
+
+        #[unsafe(method(draggingSession:endedAtPoint:operation:))]
+        fn dropped(&self, _: &NSDraggingSession, _: CGPoint, operation: NSDragOperation) {
+            if operation != NSDragOperation::None {
+                // SAFETY: the action takes an optional object.
+                unsafe { self.tryToPerform_with(sel!(captureDropped:), None) };
+            }
+        }
+    }
 
     // The signatures match those of NSView and NSResponder.
     impl StackView {
@@ -90,8 +117,22 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
-            if let Some(id) = self.entry_at(event) {
+            let entry = self.entry_at(event);
+            self.ivars().pressed.set(entry.map(|_| event.locationInWindow()));
+            if let Some(id) = entry {
                 self.choose(id);
+            }
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            let Some(start) = self.ivars().pressed.get() else { return };
+            let now = event.locationInWindow();
+            // A click is never quite still.
+            if (now.x - start.x).hypot(now.y - start.y) > 4.0 {
+                self.ivars().pressed.set(None);
+                // SAFETY: the action takes an event.
+                unsafe { self.tryToPerform_with(sel!(dragCapture:), Some(event)) };
             }
         }
 
@@ -134,11 +175,8 @@ fn card(index: usize) -> CGRect {
     CGRect::new(CGPoint::new(MARGIN, MARGIN + index as f64 * STEP), CARD)
 }
 
-fn paint_card(rect: CGRect, text: &str, picture: Option<&Arc<Frame>>, selected: bool) {
+fn paint_picture(rect: CGRect, picture: Option<&Arc<Frame>>) {
     let shape = look::rounded(rect, 9.0);
-    // A soft edge, so that a white page stands out from the background.
-    NSColor::blackColor().colorWithAlphaComponent(0.18).set();
-    look::rounded(CGRectInset(rect, -1.5, -1.5), 10.5).fill();
     NSColor::controlBackgroundColor().set();
     shape.fill();
     if let (Some(picture), Some(context)) = (picture, NSGraphicsContext::currentContext()) {
@@ -152,6 +190,13 @@ fn paint_card(rect: CGRect, text: &str, picture: Option<&Arc<Frame>>, selected: 
         );
         context.restoreGraphicsState();
     }
+}
+
+fn paint_card(rect: CGRect, text: &str, picture: Option<&Arc<Frame>>, selected: bool) {
+    // A soft edge, so that a white page stands out from the background.
+    NSColor::blackColor().colorWithAlphaComponent(0.18).set();
+    look::rounded(CGRectInset(rect, -1.5, -1.5), 10.5).fill();
+    paint_picture(rect, picture);
     if selected {
         look::color(look::YELLOW, 1.0).set();
         let edge = look::rounded(CGRectInset(rect, 1.5, 1.5), 8.0);
@@ -172,6 +217,7 @@ impl StackView {
             selected: Cell::default(),
             pictures: RefCell::default(),
             dates,
+            pressed: Cell::default(),
         });
         let frame = CGRect::new(CGPoint::ZERO, CGSize::new(STACK_WIDTH, 10.0));
         // SAFETY: the designated initializer of NSView.
@@ -218,6 +264,39 @@ impl StackView {
             menu.addItem(&crate::menu_item(self.mtm(), title, action, ""));
         }
         Some(menu)
+    }
+
+    /// Lets the pointer drag a file, with the picture of the selected card. `event` is the one from
+    /// `dragCapture:`.
+    pub fn drag_out(&self, file: &Path, event: &NSEvent) {
+        let ivars = self.ivars();
+        let index = ivars.selected.get().and_then(|id| self.index(id));
+        let (Some(index), Some(url)) = (index, NSURL::from_file_path(file)) else {
+            return;
+        };
+        let item = NSDraggingItem::initWithPasteboardWriter(
+            NSDraggingItem::alloc(),
+            ProtocolObject::from_ref(&*url),
+        );
+        // SAFETY: an image is one of the documented types.
+        unsafe { item.setDraggingFrame_contents(card(index), Some(&self.card_image(index))) };
+        let items = NSArray::from_retained_slice(&[item]);
+        self.beginDraggingSessionWithItems_event_source(
+            &items,
+            event,
+            ProtocolObject::from_ref(self),
+        );
+    }
+
+    /// The picture on a card without its label, for under the pointer.
+    fn card_image(&self, index: usize) -> Retained<NSImage> {
+        let id = self.ivars().entries.borrow()[index].id;
+        let picture = self.ivars().pictures.borrow().get(&id).cloned();
+        let handler = RcBlock::new(move |rect: CGRect| {
+            paint_picture(rect, picture.as_ref());
+            Bool::YES
+        });
+        NSImage::imageWithSize_flipped_drawingHandler(CARD, true, &handler)
     }
 
     /// The user chose a card.

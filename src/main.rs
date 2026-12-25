@@ -5,6 +5,7 @@
 
 mod access;
 mod capture;
+mod crop;
 mod document;
 mod drawing;
 mod export;
@@ -16,6 +17,7 @@ mod overlay;
 mod page;
 mod permissions;
 mod preview;
+mod recorder;
 mod scrollbar;
 mod settings;
 mod sheet;
@@ -44,22 +46,12 @@ use objc2_core_foundation::CGRect;
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString, ns_string};
 
 use capture::{Camera, CaptureError, Shot};
-use hotkeys::{ENTIRE_PAGE, ESCAPE, HotKey, SELECTION, Shortcut, VISIBLE_PART};
+use hotkeys::{ACTIONS, ESCAPE_ID, ESCAPE_KEY, HotKey, PAGE, SELECTION, Shortcut, WINDOW};
 use overlay::{Overlay, ProgressPanel, Selection};
 use permissions::{Permission, show_error};
 use settings::{After, Settings};
 use target::Window;
 use threads::{Work, later, on_main, run_in_background};
-
-const MENU: [(&str, &str, &Shortcut); 3] = [
-    (
-        "Entire Page",
-        "arrow.up.and.down.text.horizontal",
-        &ENTIRE_PAGE,
-    ),
-    ("Window", "macwindow", &VISIBLE_PART),
-    ("Selection", "rectangle.dashed", &SELECTION),
-];
 
 /// Main thread state.
 #[derive(Default)]
@@ -68,8 +60,10 @@ struct App {
     status_item: Option<Retained<NSStatusItem>>,
     /// The menu item about a missing permission, and the line below it.
     warning: Vec<Retained<NSMenuItem>>,
-    /// Kept registered for as long as the app runs.
-    _hot_keys: Vec<HotKey>,
+    /// The menu items in the order of `ACTIONS`.
+    captures: Vec<Retained<NSMenuItem>>,
+    /// The shortcuts work for as long as these exist.
+    hot_keys: Vec<HotKey>,
     /// The capture in progress, from its start until its result is shown.
     capture: Option<Capture>,
 }
@@ -180,6 +174,8 @@ fn main() {
 }
 
 fn set_up(mtm: MainThreadMarker, delegate: &Delegate) {
+    // Left over from last time.
+    run_in_background(|| export::tidy_drag_folder(Duration::ZERO));
     let installed = hotkeys::install(shortcut_pressed);
     let menu = NSMenu::new(mtm);
     menu.setDelegate(Some(ProtocolObject::from_ref(delegate)));
@@ -193,25 +189,13 @@ fn set_up(mtm: MainThreadMarker, delegate: &Delegate) {
         ns_string!("Capture"),
         mtm,
     ));
-    let mut hot_keys = Vec::new();
-    for (title, image, shortcut) in MENU {
-        let hot_key = installed.then(|| HotKey::register(shortcut)).flatten();
-        let item = own_item(mtm, delegate, title, sel!(capture:), shortcut.key);
-        item.setTag(shortcut.id as isize);
-        item.setImage(Some(&look::symbol(image, "")));
-        item.setKeyEquivalentModifierMask(
-            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
-        );
-        match hot_key {
-            Some(hot_key) => hot_keys.push(hot_key),
-            None => {
-                // The item still works; just do not promise a shortcut that does nothing.
-                item.setKeyEquivalent(ns_string!(""));
-                item.setToolTip(Some(ns_string!("The shortcut is used by another app.")));
-            }
-        }
+    let items = ACTIONS.map(|action| {
+        let item = own_item(mtm, delegate, action.name, sel!(capture:), "");
+        item.setTag(action.id as isize);
+        item.setImage(Some(&look::symbol(action.image, "")));
         menu.addItem(&item);
-    }
+        item
+    });
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     let captures = own_item(mtm, delegate, "Captures…", sel!(showCaptures:), "");
     captures.setImage(Some(&look::symbol("square.stack", "")));
@@ -226,12 +210,46 @@ fn set_up(mtm: MainThreadMarker, delegate: &Delegate) {
     status_item.setMenu(Some(&menu));
     app(|a| {
         a.status_item = Some(status_item);
-        a._hot_keys = hot_keys;
+        a.captures = items.into();
         a.warning = vec![warning, line];
     });
+    if installed {
+        use_shortcuts();
+    }
     set_icon(mtm, &look::menu_bar_icon());
     NSApplication::sharedApplication(mtm).setMainMenu(Some(&edit_menu(mtm)));
     settings::show_once(mtm);
+}
+
+/// Turns the shortcuts on as the user has chosen them, and shows them in the menu.
+fn use_shortcuts() {
+    pause_shortcuts();
+    let items = app(|a| a.captures.clone());
+    for (action, item) in ACTIONS.into_iter().zip(items) {
+        let shortcut = Shortcut::load(action);
+        let hot_key = shortcut
+            .as_ref()
+            .and_then(|s| HotKey::register(action.id, s));
+        let none = ("", NSEventModifierFlags::empty());
+        let ((key, flags), problem) = match (&shortcut, &hot_key) {
+            (Some(shortcut), Some(_)) => ((shortcut.key.as_str(), shortcut.flags()), None),
+            // The item works without one too; just do not promise a shortcut that does nothing.
+            (Some(_), None) => (
+                none,
+                Some(ns_string!("The shortcut is used by another app.")),
+            ),
+            (None, _) => (none, None),
+        };
+        item.setKeyEquivalent(&NSString::from_str(key));
+        item.setKeyEquivalentModifierMask(flags);
+        item.setToolTip(problem);
+        app(|a| a.hot_keys.extend(hot_key));
+    }
+}
+
+/// Turns the shortcuts off until `use_shortcuts`.
+fn pause_shortcuts() {
+    app(|a| a.hot_keys.clear());
 }
 
 fn set_icon(mtm: MainThreadMarker, image: &NSImage) {
@@ -302,7 +320,7 @@ fn menu_item(
 /// Entry point for shortcuts and menu items. Leaves the event handler before doing any work.
 fn shortcut_pressed(id: u32) {
     on_main(move |mtm| {
-        if id == ESCAPE.id {
+        if id == ESCAPE_ID {
             return cancel(mtm);
         }
         // Nothing else gets the mouse or the keyboard while a dialog is open.
@@ -315,11 +333,11 @@ fn shortcut_pressed(id: u32) {
         if !Permission::ScreenRecording.ensure(mtm) {
             return;
         }
-        if id == VISIBLE_PART.id {
+        if id == WINDOW.id {
             capture_visible(mtm);
         } else if id == SELECTION.id {
             capture_selection(mtm);
-        } else if id == ENTIRE_PAGE.id && Permission::Accessibility.ensure(mtm) {
+        } else if id == PAGE.id && Permission::Accessibility.ensure(mtm) {
             capture_page(mtm);
         }
     });
@@ -454,7 +472,7 @@ fn begin() {
         window.orderOut(None);
     }
     let capture = Capture {
-        _escape: HotKey::register(&ESCAPE),
+        _escape: HotKey::register(ESCAPE_ID, &Shortcut::new(ESCAPE_KEY, 0, "")),
         hidden,
         ..Default::default()
     };
