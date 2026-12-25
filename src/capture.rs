@@ -51,7 +51,7 @@ pub struct Shot {
 }
 
 /// Region of an image in pixels, from the top left.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PixelRect {
     pub x: usize,
     pub y: usize,

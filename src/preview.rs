@@ -30,9 +30,9 @@ use objc2_foundation::{
 };
 use objc2_uniform_type_identifiers::UTType;
 
-use crate::capture::Shot;
+use crate::capture::{PixelRect, Shot};
 use crate::document::{self, Document};
-use crate::drawing::PictureView;
+use crate::drawing::{Mode, PictureView};
 use crate::export::{self, Format};
 use crate::library::{self, Saved};
 use crate::look::{self, Card, Color, symbol};
@@ -50,13 +50,14 @@ const AHEAD_LIMIT: usize = 100_000_000;
 const MIN_SIZE: CGSize = CGSize::new(900.0, 460.0);
 
 /// The first choice puts the tools away. In the order of `TOOL_KEYS`.
-const TOOLS: [(&str, &str, Option<Tool>); 6] = [
-    ("cursorarrow", "Select and move", None),
-    ("arrow.up.right", "Arrow", Some(Tool::Arrow)),
-    ("rectangle", "Rectangle", Some(Tool::Rectangle)),
-    ("scribble", "Pen", Some(Tool::Pen)),
-    ("textformat", "Text", Some(Tool::Text)),
-    ("rectangle.fill", "Hide", Some(Tool::Hide)),
+const TOOLS: [(&str, &str, Mode); 7] = [
+    ("cursorarrow", "Select and move", Mode::Select),
+    ("arrow.up.right", "Arrow", Mode::Draw(Tool::Arrow)),
+    ("rectangle", "Rectangle", Mode::Draw(Tool::Rectangle)),
+    ("scribble", "Pen", Mode::Draw(Tool::Pen)),
+    ("textformat", "Text", Mode::Draw(Tool::Text)),
+    ("rectangle.fill", "Hide", Mode::Draw(Tool::Hide)),
+    ("crop", "Crop", Mode::Crop),
 ];
 const COLORS: [(&str, Color); 6] = [
     ("Red", (0.90, 0.16, 0.14)),
@@ -163,6 +164,8 @@ struct PreviewIvars {
     /// Holds colours and widths. Only visible while they make a difference.
     styles: Retained<Card>,
     copy_button: Retained<NSButton>,
+    /// Of the picture, as the subtitle shows it.
+    size: Cell<Option<(usize, usize)>>,
     color: Cell<Color>,
     width: Cell<f64>,
     /// An export is running or its dialog is open.
@@ -364,6 +367,11 @@ define_class!(
             ivars.styles.setHidden(style.is_none());
             if picture.is_some_and(|p| p.has_tool() && p.has_selection()) {
                 self.set_status("press V to move or change what you drew");
+            } else if self.picture().is_some_and(|p| p.is_cropping()) {
+                self.set_status("drag the edges or a new area, then press Return");
+            } else if ivars.size.get() != self.picture().map(|p| p.size()) {
+                // A crop was undone, for example.
+                self.set_status("");
             }
             if let Some(Style { color, width }) = style {
                 ivars.color.set(color);
@@ -437,7 +445,7 @@ impl Preview {
             mtm,
             Row::Tool,
             &TOOLS.map(|(image, name, _)| symbol(image, name)),
-            &std::array::from_fn::<_, 6, _>(|i| {
+            &std::array::from_fn::<_, { TOOLS.len() }, _>(|i| {
                 let key = TOOL_KEYS[i..i + 1].to_uppercase();
                 format!("{} ({key})", names[i])
             }),
@@ -479,6 +487,7 @@ impl Preview {
             widths: widths.clone(),
             styles: styles.clone(),
             copy_button: copy_button.clone(),
+            size: Cell::default(),
             color: Cell::new(color),
             width: Cell::new(width),
             busy: Cell::new(false),
@@ -780,7 +789,7 @@ impl Preview {
                 up_to_date
                     && near.contains(&document.id)
                     && document.frame.data.len() <= AHEAD_LIMIT
-                    && document.picture.marks().0.is_empty()
+                    && document.picture.is_unchanged()
             };
             if !keep && !document.is_needed() {
                 self.with_item(document.id, |item| item.document.take());
@@ -929,7 +938,7 @@ impl Preview {
         document.picture.deselect();
         document.picture.set_style(self.style());
         let tool = ivars.tools.selectedSegment().max(0) as usize;
-        document.picture.set_tool(TOOLS[tool].2);
+        document.picture.set_mode(TOOLS[tool].2);
         self.set_status(document.remark);
         self.update_toolbar();
         // Keep the keyboard in the stack while the user goes through it.
@@ -948,7 +957,7 @@ impl Preview {
             return;
         };
         let document = self.with_item(id, |item| item.document.clone()).flatten();
-        let drawn = document.is_some_and(|document| document.has_unsaved_marks());
+        let drawn = document.is_some_and(|document| document.has_unsaved_changes());
         let only_here = self.with_item(id, |item| item.is_only_here()) == Some(true);
         let sure = if drawn {
             confirm_discard(self.mtm(), "Delete")
@@ -997,7 +1006,7 @@ impl Preview {
             .iter()
             .filter_map(open)
             .collect();
-        if open.iter().any(|document| document.has_unsaved_marks()) {
+        if open.iter().any(|document| document.has_unsaved_changes()) {
             return confirm_discard(self.mtm(), action);
         }
         // Closing the only capture is how to say no to it. Several may have been forgotten.
@@ -1010,7 +1019,7 @@ impl Preview {
     fn choose_tool(&self, index: usize) {
         self.ivars().tools.setSelectedSegment(index as isize);
         if let Some(picture) = self.picture() {
-            picture.set_tool(TOOLS[index].2);
+            picture.set_mode(TOOLS[index].2);
             self.ivars().window.makeFirstResponder(Some(&picture));
         }
     }
@@ -1095,11 +1104,12 @@ impl Preview {
 
     /// What an export needs, ready to be sent to a worker thread.
     fn start_export(&self, document: Rc<Document>) -> Export {
-        let (marks, version) = document.picture.marks();
+        let (marks, crop, version) = document.picture.changes();
         Export {
             frame: document.frame.clone(),
             scale: document.scale,
             marks,
+            crop,
             version,
             origin: MainThreadBound::new((self.retain(), document), self.mtm()),
             work: Work::start(),
@@ -1109,9 +1119,10 @@ impl Preview {
     /// Shows the size of the picture and what just happened, under the title.
     fn set_status(&self, text: &str) {
         let ivars = self.ivars();
-        let Some(size) = ivars.current.borrow().as_ref().map(|d| d.size.clone()) else {
+        let Some(size) = ivars.current.borrow().as_ref().map(|d| d.size()) else {
             return;
         };
+        ivars.size.set(self.picture().map(|p| p.size()));
         let subtitle = match text {
             "" => size,
             _ => format!("{size} · {text}"),
@@ -1270,6 +1281,7 @@ struct Export {
     frame: Arc<Frame>,
     scale: f64,
     marks: Vec<Mark>,
+    crop: Option<PixelRect>,
     version: usize,
     origin: MainThreadBound<(Retained<Preview>, Rc<Document>)>,
     work: Work,
@@ -1278,7 +1290,7 @@ struct Export {
 impl Export {
     /// The picture with the drawing on it.
     fn picture(&self) -> Result<Arc<Frame>, String> {
-        marks::flatten(&self.frame, self.scale, &self.marks)
+        marks::flatten(&self.frame, self.scale, &self.marks, self.crop)
     }
 
     fn finish(
@@ -1305,7 +1317,7 @@ impl Export {
 fn confirm_discard(mtm: MainThreadMarker, action: &str) -> bool {
     confirm(
         mtm,
-        "Your drawings are not saved",
+        "Your changes are not saved",
         "Copy or save the picture to keep them.",
         &format!("{action} Anyway"),
     )

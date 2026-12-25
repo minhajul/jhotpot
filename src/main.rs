@@ -5,6 +5,7 @@
 
 mod access;
 mod capture;
+mod crop;
 mod document;
 mod drawing;
 mod export;

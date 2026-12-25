@@ -10,13 +10,14 @@ and selections too.
 - **You can watch it work.** A small panel shows the page growing, and where each picture was joined.
 - **Honest about problems.** If part of a page could not be joined reliably, Jhotpot stops and tells
   you.
-- **Draw on it.** Arrows, boxes, pen, text, and a black box that really removes what it covers.
+- **Draw on it and crop it.** Arrows, boxes, pen, text, and a black box that really removes what it
+  covers.
 - **All your captures in one window.** Go through what you saved, and draw on it later. They stay
   ordinary files in your own folders.
 - **Small and private.** About 0.7 MB, practically no CPU when idle, and it never uses the network.
 
-[Install](#install) · [Capture](#capture) · [Captures](#captures) · [Draw](#draw) · [Settings](#settings) ·
-[Permissions](#permissions) · [Limitations](#limitations)
+[Install](#install) · [Capture](#capture) · [Captures](#captures) · [Draw and crop](#draw-and-crop) ·
+[Settings](#settings) · [Permissions](#permissions) · [Limitations](#limitations)
 
 > [!NOTE]
 > Jhotpot is new. Joining pages is tested with generated images and with pages of about 15 well-known
@@ -82,7 +83,7 @@ the Finder or to move it to the Trash.
 macOS may ask once whether Jhotpot may read the folder, for example the Desktop. Captures that are only
 in iCloud have an empty card until you open them, because macOS has to download them first.
 
-## Draw
+## Draw and crop
 
 | Key | Tool      |                                                         |
 | --- | --------- | ------------------------------------------------------- |
@@ -91,6 +92,7 @@ in iCloud have an empty card until you open them, because macOS has to download 
 | P   | Pen       |                                                         |
 | T   | Text      | Return finishes it, Esc drops it                        |
 | H   | Hide      | A black box; the pixels under it are not in the file    |
+| C   | Crop      | Drag an edge or a new area; Return when done            |
 | V   | Select    | To change what you drew                                 |
 
 To change something, press V and click it, or hold Cmd while you click. Then you can:
@@ -100,6 +102,9 @@ To change something, press V and click it, or hold Cmd while you click. Then you
 - choose another colour or width, which also works while you type
 - double-click a text to edit it
 - press Delete to remove it
+
+**When you crop,** the rest gets dark but stays there until you copy or save. Until then you can choose
+Crop again to change it, or press Delete to go back to the whole picture.
 
 The drawing becomes part of the picture when you copy or save it.
 

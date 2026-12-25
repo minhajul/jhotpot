@@ -14,12 +14,12 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::{NSDictionary, NSString};
 
-use crate::capture::bitmap_context;
+use crate::capture::{PixelRect, bitmap_context};
 use crate::look::{Color, color};
 use crate::stitch::Frame;
 
-/// Keys for no tool, then for each tool in the order of the variants, and Esc.
-pub const TOOL_KEYS: &str = "varpth\u{1b}";
+/// Keys for the tools in the order of the toolbar, and Esc.
+pub const TOOL_KEYS: &str = "varpthc\u{1b}";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
@@ -301,6 +301,8 @@ struct Version {
     /// Different for every version, to tell whether this one was exported.
     id: usize,
     marks: Vec<Mark>,
+    /// The part of the picture to keep, or `None` for all of it.
+    crop: Option<PixelRect>,
 }
 
 /// The marks on a picture, with undo and redo. The marks later in the list are on top.
@@ -347,6 +349,23 @@ impl Drawing {
         let before = self.now.clone();
         change(&mut self.now.marks);
         self.finish_change(before);
+    }
+
+    pub fn crop(&self) -> Option<PixelRect> {
+        self.now.crop
+    }
+
+    pub fn set_crop(&mut self, crop: Option<PixelRect>) {
+        if crop != self.now.crop {
+            let before = self.now.clone();
+            self.now.crop = crop;
+            self.finish_change(before);
+        }
+    }
+
+    /// Whether the picture is as it was.
+    pub fn is_empty(&self) -> bool {
+        self.now.marks.is_empty() && self.now.crop.is_none()
     }
 
     /// Adds a mark on top and selects it.
@@ -414,9 +433,17 @@ impl Drawing {
 /// The drawing before a change that is still going on.
 pub struct Before(Version);
 
-/// The picture with the marks painted into its pixels. Slow for large pictures, so call it from a
+/// The part of the picture to keep, with the marks painted into its pixels. Slow for large pictures, so call it from a
 /// worker thread.
-pub fn flatten(frame: &Arc<Frame>, scale: f64, marks: &[Mark]) -> Result<Arc<Frame>, String> {
+pub fn flatten(
+    frame: &Arc<Frame>,
+    scale: f64,
+    marks: &[Mark],
+    crop: Option<PixelRect>,
+) -> Result<Arc<Frame>, String> {
+    let part = crop.map(|c| Arc::new(frame.crop(c.x, c.y, c.width, c.height)));
+    let frame = part.as_ref().unwrap_or(frame);
+    let (x, y) = crop.map_or((0.0, 0.0), |c| (c.x as f64, c.y as f64));
     if marks.is_empty() {
         return Ok(frame.clone());
     }
@@ -426,7 +453,7 @@ pub fn flatten(frame: &Arc<Frame>, scale: f64, marks: &[Mark]) -> Result<Arc<Fra
         let context =
             bitmap_context(&mut data, width, height).ok_or("There is not enough memory.")?;
         // From pixels at the bottom left to points at the top left.
-        CGContext::translate_ctm(Some(&context), 0.0, height as f64);
+        CGContext::translate_ctm(Some(&context), -x, height as f64 + y);
         CGContext::scale_ctm(Some(&context), scale, -scale);
         let graphics = NSGraphicsContext::graphicsContextWithCGContext_flipped(&context, true);
         NSGraphicsContext::saveGraphicsState_class();
@@ -487,7 +514,7 @@ mod tests {
     fn hide_replaces_every_pixel_and_nothing_else() {
         let original = picture();
         let hidden = mark(Tool::Hide, &[(50.3, 30.2), (20.0, 10.0)]);
-        let out = flatten(&original, SCALE, &[hidden]).unwrap();
+        let out = flatten(&original, SCALE, &[hidden], None).unwrap();
         for y in 0..out.height {
             for x in 0..out.width {
                 let inside = (40..102).contains(&x) && (20..62).contains(&y);
@@ -500,22 +527,67 @@ mod tests {
     }
 
     #[test]
+    fn a_crop_keeps_its_part_with_the_marks_in_place() {
+        let marks = [
+            mark(Tool::Hide, &[(20.0, 10.0), (50.0, 30.0)]),
+            mark(Tool::Rectangle, &[(10.0, 10.0), (90.0, 70.0)]),
+        ];
+        let all = flatten(&picture(), SCALE, &marks, None).unwrap();
+        let (x, y, width, height) = (31, 25, 120, 90);
+        let crop = PixelRect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let part = flatten(&picture(), SCALE, &marks, Some(crop)).unwrap();
+        assert_eq!((part.width, part.height), (width, height));
+        assert!(part.data == all.crop(x, y, width, height).data);
+        let plain = flatten(&picture(), SCALE, &[], Some(crop)).unwrap();
+        assert_eq!((plain.width, plain.height), (width, height));
+    }
+
+    #[test]
+    fn a_crop_can_be_undone() {
+        let part = |x| {
+            Some(PixelRect {
+                x,
+                y: 0,
+                width: 50,
+                height: 50,
+            })
+        };
+        let mut drawing = Drawing::default();
+        drawing.set_crop(part(1));
+        drawing.set_crop(part(2));
+        let version = drawing.version();
+        drawing.set_crop(part(2));
+        assert_eq!(drawing.version(), version);
+        drawing.undo();
+        assert_eq!((drawing.crop(), drawing.is_empty()), (part(1), false));
+        drawing.undo();
+        assert!(drawing.is_empty());
+        drawing.redo();
+        assert_eq!(drawing.crop(), part(1));
+    }
+
+    #[test]
     fn shapes_are_drawn_where_they_were_dragged() {
         let rectangle = mark(Tool::Rectangle, &[(10.0, 10.0), (60.0, 40.0)]);
-        let out = flatten(&picture(), SCALE, &[rectangle]).unwrap();
+        let out = flatten(&picture(), SCALE, &[rectangle], None).unwrap();
         assert!(is_red(pixel(&out, 10.0, 25.0)) && is_red(pixel(&out, 35.0, 40.0)));
         assert_eq!(pixel(&out, 35.0, 25.0), GREY);
         assert_eq!(pixel(&out, 35.0, 70.0), GREY);
 
         let arrow = mark(Tool::Arrow, &[(10.0, 70.0), (90.0, 70.0)]);
-        let out = flatten(&picture(), SCALE, &[arrow]).unwrap();
+        let out = flatten(&picture(), SCALE, &[arrow], None).unwrap();
         assert!(is_red(pixel(&out, 15.0, 70.0)) && is_red(pixel(&out, 86.0, 70.0)));
         // The head is wider than the line, and only at the end.
         assert!(is_red(pixel(&out, 74.0, 64.0)));
         assert_eq!(pixel(&out, 15.0, 64.0), GREY);
 
         let pen = mark(Tool::Pen, &[(5.0, 5.0), (50.0, 5.0), (50.0, 60.0)]);
-        let out = flatten(&picture(), SCALE, &[pen]).unwrap();
+        let out = flatten(&picture(), SCALE, &[pen], None).unwrap();
         assert!(is_red(pixel(&out, 25.0, 5.0)) && is_red(pixel(&out, 50.0, 30.0)));
         assert_eq!(pixel(&out, 25.0, 30.0), GREY);
     }
@@ -525,7 +597,7 @@ mod tests {
         let mut text = mark(Tool::Text, &[(10.0, 20.0)]);
         text.text = "L".into();
         let bounds = text.bounds();
-        let out = flatten(&picture(), SCALE, &[text]).unwrap();
+        let out = flatten(&picture(), SCALE, &[text], None).unwrap();
         let red: Vec<(usize, usize)> = (0..out.height)
             .flat_map(|y| (0..out.width).map(move |x| (x, y)))
             .filter(|&(x, y)| is_red(out.row(y)[x * 4..x * 4 + 3].try_into().unwrap()))
@@ -668,7 +740,7 @@ mod tests {
         text.text = "HHH".into();
         text.style.color = (0.0, 1.0, 0.0);
         text.move_by(20.0, 40.0);
-        let out = flatten(&picture(), SCALE, std::slice::from_ref(&text)).unwrap();
+        let out = flatten(&picture(), SCALE, std::slice::from_ref(&text), None).unwrap();
         let green = |[b, g, r]: [u8; 3]| g > 240 && r < 60 && b < 60;
         let found: Vec<usize> = (0..out.height)
             .filter(|&y| {

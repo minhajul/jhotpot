@@ -28,8 +28,6 @@ pub struct Document {
     pub picture: Retained<PictureView>,
     /// Everything there is to see of it.
     pub view: Retained<NSView>,
-    /// Size of the picture, for the subtitle.
-    pub size: String,
     pub remark: &'static str,
     /// Version of the drawing that was copied or saved last. A file starts with version 0, which is
     /// no drawing. `None` if there is only this one here.
@@ -41,6 +39,16 @@ pub struct Document {
 }
 
 impl Document {
+    /// Size of what is kept of the picture, for the subtitle.
+    pub fn size(&self) -> String {
+        let (width, height) = self.picture.size();
+        format!(
+            "{} × {} px",
+            look::thousands(width),
+            look::thousands(height)
+        )
+    }
+
     /// `space` is the size of its place in the window. `target` closes the warning.
     pub fn new(
         mtm: MainThreadMarker,
@@ -85,11 +93,9 @@ impl Document {
             );
             view.addSubview(&MapView::new(mtm, map, scroll, place));
         }
-        let (width, height) = (look::thousands(frame.width), look::thousands(frame.height));
         Rc::new(Self {
             id,
             modified: Cell::new(modified),
-            size: format!("{width} × {height} px"),
             frame,
             scale,
             picture,
@@ -102,14 +108,14 @@ impl Document {
     }
 
     /// Ends typing, so don't call it while something is borrowed.
-    pub fn has_unsaved_marks(&self) -> bool {
+    pub fn has_unsaved_changes(&self) -> bool {
         self.picture
-            .has_unsaved_marks(self.exported.get().unwrap_or(0))
+            .has_unsaved_changes(self.exported.get().unwrap_or(0))
     }
 
     /// Whether the drawing would be gone without this. Ends typing as well.
     pub fn is_needed(&self) -> bool {
-        self.picture.has_unsaved_marks(self.saved.get())
+        self.picture.has_unsaved_changes(self.saved.get())
     }
 }
 
