@@ -1,6 +1,7 @@
 //! Privacy permissions, and alerts.
 
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSAlert, NSAlertSecondButtonReturn, NSApplication, NSWorkspace};
@@ -9,7 +10,7 @@ use objc2_application_services::{
 };
 use objc2_core_foundation::{CFBoolean, CFDictionary};
 use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
-use objc2_foundation::{NSString, NSURL, NSUserDefaults, ns_string};
+use objc2_foundation::{NSString, NSURL, ns_string};
 
 use crate::settings;
 
@@ -31,11 +32,6 @@ impl Permission {
 
     pub fn first_missing() -> Option<Self> {
         Self::ALL.into_iter().find(|p| !p.granted())
-    }
-
-    /// Still missing although the user was asked.
-    pub fn refused(self) -> bool {
-        self.asked() && !self.granted()
     }
 
     pub fn granted(self) -> bool {
@@ -67,16 +63,14 @@ impl Permission {
         }
     }
 
-    fn asked_key(self) -> &'static NSString {
-        match self {
-            Self::ScreenRecording => ns_string!("askedScreenRecording"),
-            Self::Accessibility => ns_string!("askedAccessibility"),
-        }
+    fn asked_flag(self) -> &'static AtomicBool {
+        static ASKED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+        &ASKED[self as usize]
     }
 
-    /// Whether the user was asked before.
-    fn asked(self) -> bool {
-        NSUserDefaults::standardUserDefaults().boolForKey(self.asked_key())
+    /// Whether the user was asked since Jhotpot was opened.
+    pub fn asked(self) -> bool {
+        self.asked_flag().load(Ordering::Relaxed)
     }
 
     /// Checks the permission right before it is needed. If it is missing, this opens the settings,
@@ -89,40 +83,40 @@ impl Permission {
         granted
     }
 
-    /// Lets the user decide: in the prompt from macOS the first time, in System Settings later,
-    /// because the prompt does not come back.
+    /// Asks the user, with the prompt from macOS.
     pub fn ask(self) {
-        let asked = self.asked();
-        NSUserDefaults::standardUserDefaults().setBool_forKey(true, self.asked_key());
+        if self.asked_flag().swap(true, Ordering::Relaxed) {
+            // The prompt comes only once. The switch is in System Settings.
+            return self.open_system_settings();
+        }
+        // An answer from before does not count any more if the app is signed differently now, but
+        // it looks switched on and keeps macOS from asking again.
+        self.forget();
         self.request();
-        if asked {
-            let pane = match self {
-                Self::ScreenRecording => "Privacy_ScreenCapture",
-                Self::Accessibility => "Privacy_Accessibility",
-            };
-            let url = format!("x-apple.systempreferences:com.apple.preference.security?{pane}");
-            if let Some(url) = NSURL::URLWithString(&NSString::from_str(&url)) {
-                NSWorkspace::sharedWorkspace().openURL(&url);
-            }
+    }
+
+    fn open_system_settings(self) {
+        let pane = match self {
+            Self::ScreenRecording => "Privacy_ScreenCapture",
+            Self::Accessibility => "Privacy_Accessibility",
+        };
+        let url = format!("x-apple.systempreferences:com.apple.preference.security?{pane}");
+        if let Some(url) = NSURL::URLWithString(&NSString::from_str(&url)) {
+            NSWorkspace::sharedWorkspace().openURL(&url);
         }
     }
 
-    /// Makes macOS forget its answer for Jhotpot, and only for Jhotpot. After an update that is
-    /// signed differently, the old answer no longer counts but still shows as allowed.
-    pub fn reset(self) -> Result<(), String> {
+    /// Makes macOS forget its answer for Jhotpot, and only for Jhotpot. Only call it when the
+    /// permission is missing. If it fails, there was nothing to forget or the user has to use
+    /// System Settings, which is where asking leads then.
+    fn forget(self) {
         let service = match self {
             Self::ScreenRecording => "ScreenCapture",
             Self::Accessibility => "Accessibility",
         };
-        let output = Command::new("/usr/bin/tccutil")
+        let _ = Command::new("/usr/bin/tccutil")
             .args(["reset", service, "com.jhotpot.app"])
-            .output()
-            .map_err(|error| error.to_string())?;
-        if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).into_owned());
-        }
-        NSUserDefaults::standardUserDefaults().setBool_forKey(false, self.asked_key());
-        Ok(())
+            .output();
     }
 }
 

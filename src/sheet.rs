@@ -59,7 +59,7 @@ fn paragraph(mtm: MainThreadMarker, text: &str, size: f64, width: f64) -> Retain
 }
 
 /// The line between two rows, `y` from the upper edge of the card.
-pub fn line(mtm: MainThreadMarker, y: f64) -> Retained<Card> {
+fn line(mtm: MainThreadMarker, y: f64) -> Retained<Card> {
     let size = CGSize::new(INNER - 2.0 * PADDING, 1.0);
     let line = Card::new(mtm, size, &NSColor::separatorColor(), 0.0);
     line.setFrameOrigin(CGPoint::new(PADDING, y));

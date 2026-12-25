@@ -110,12 +110,13 @@ allowed and what is missing. As long as something is missing, the menu has a lin
 | **Screen Recording** | Every capture. macOS calls it Screen & System Audio Recording; Jhotpot does not record sound. |
 | **Accessibility**    | Finding and scrolling an entire page, and hiding browser tabs.                |
 
-Click **Reopen Jhotpot** after you turn on Screen Recording.
+After you turn on Screen Recording, click **Reopen Jhotpot** to finish.
 
 ### If macOS asks again after a rebuild
 
 Without a certificate, macOS takes every build for a different app. The switches in System Settings
-still look on, but no longer count. Click **Start Over** in the settings and allow them again.
+still look on, but no longer count. Click **Allow…** in the settings; Jhotpot clears the old answer and
+macOS asks again.
 
 To avoid this, sign with a certificate of your own:
 

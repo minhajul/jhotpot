@@ -13,10 +13,11 @@ use objc2_foundation::{NSBundle, NSObject, NSObjectProtocol, NSString};
 
 use crate::look::{self, Card};
 use crate::permissions::{Permission, show_error};
-use crate::sheet::{INNER, Rows, SHORT, TALL, add_right, button, line, surface};
+use crate::sheet::{INNER, Rows, SHORT, TALL, add_right, button, surface};
 
 pub struct Row {
     permission: Permission,
+    about: Retained<NSTextField>,
     status: Retained<NSTextField>,
     allow: Retained<NSButton>,
 }
@@ -28,8 +29,9 @@ pub struct Ivars {
     done: Retained<Card>,
     /// The two permissions.
     list: Retained<Card>,
-    /// Shown when macOS still says no after the user was asked.
-    help: Retained<Card>,
+    /// For Screen Recording, in place of its Allow button once the user was asked: only a new
+    /// process gets that permission, so this one cannot see that it was given.
+    reopen: OnceCell<Retained<NSButton>>,
 }
 
 define_class!(
@@ -50,15 +52,6 @@ define_class!(
         fn allow(&self, button: &NSButton) {
             // The tag is the index of the row.
             self.rows()[button.tag() as usize].permission.ask();
-        }
-
-        #[unsafe(method(startOver:))]
-        fn start_over(&self, _: Option<&AnyObject>) {
-            for permission in Permission::ALL.into_iter().filter(|p| p.refused()) {
-                if let Err(message) = permission.reset() {
-                    show_error(self.mtm(), "The permission could not be reset", &message);
-                }
-            }
         }
 
         #[unsafe(method(reopen:))]
@@ -100,16 +93,12 @@ impl Access {
             rows: OnceCell::new(),
             done: clear(SHORT),
             list: clear(2.0 * TALL),
-            help: clear(SHORT),
+            reopen: OnceCell::new(),
         });
         // SAFETY: the designated initializer of NSObject.
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         let Ivars {
-            card,
-            done,
-            list,
-            help,
-            ..
+            card, done, list, ..
         } = this.ivars();
         let text = NSColor::labelColor();
         let allowed = |text_: &str| look::label(mtm, text_, 13.0, look::semibold(), &text);
@@ -121,21 +110,18 @@ impl Access {
             let allow = button(mtm, "Allow…", &this, sel!(allow:));
             allow.setTag(index as isize);
             let top = rows.height();
-            rows.add(Permission::name(permission), about, &allow);
+            let about = rows.add(Permission::name(permission), about, &allow);
             let status = allowed("✓ Allowed");
             add_right(list, &status, top + TALL / 2.0);
             Row {
                 permission,
+                about,
                 status,
                 allow,
             }
         };
         let rows = [
-            row(
-                0,
-                Permission::ScreenRecording,
-                "To take pictures. Jhotpot does not record sound.",
-            ),
+            row(0, Permission::ScreenRecording, FOR_PICTURES),
             row(
                 1,
                 Permission::Accessibility,
@@ -143,22 +129,12 @@ impl Access {
             ),
         ];
         let _ = this.ivars().rows.set(rows);
-
-        let again = button(mtm, "Start Over", &this, sel!(startOver:));
-        let tip = "Makes macOS forget its answer for Jhotpot and ask again";
-        again.setToolTip(Some(&NSString::from_str(tip)));
-        let mut rows = Rows::new(help.clone());
-        rows.add("Already switched on?", "", &again);
         let reopen = button(mtm, "Reopen Jhotpot", &this, sel!(reopen:));
-        let tip = "Screen Recording only takes effect after that";
-        reopen.setToolTip(Some(&NSString::from_str(tip)));
-        let x = again.frame().origin.x - reopen.frame().size.width - 6.0;
-        help.add(&reopen, x, again.frame().origin.y);
+        add_right(list, &reopen, TALL / 2.0);
+        let _ = this.ivars().reopen.set(reopen);
 
         card.add(done, 0.0, 0.0);
         card.add(list, 0.0, 0.0);
-        card.add(help, 0.0, 2.0 * TALL);
-        help.addSubview(&line(mtm, 0.0));
         this.refresh();
         this
     }
@@ -174,35 +150,38 @@ impl Access {
     /// Looks at the permissions and shows what there is to do. Returns whether the card has another
     /// height now.
     pub fn refresh(&self) -> bool {
-        for row in self.rows() {
-            let granted = row.permission.granted();
-            row.status.setHidden(!granted);
-            row.allow.setHidden(granted);
-        }
-        let missing = Permission::first_missing().is_some();
-        let refused = Permission::ALL.into_iter().any(Permission::refused);
-        self.show(missing, refused)
+        self.show(Permission::ALL.map(|p| (p.granted(), p.asked())))
     }
 
-    fn show(&self, missing: bool, refused: bool) -> bool {
+    /// `state` says for each permission whether it is granted, and whether the user was asked.
+    fn show(&self, state: [(bool, bool); 2]) -> bool {
+        for (row, (granted, asked)) in self.rows().iter().zip(state) {
+            row.status.setHidden(!granted);
+            let mut allow = !granted;
+            if row.permission == Permission::ScreenRecording {
+                let reopen = !granted && asked;
+                allow &= !reopen;
+                if let Some(button) = self.ivars().reopen.get() {
+                    button.setHidden(!reopen);
+                }
+                let about = if reopen { TURNED_ON } else { FOR_PICTURES };
+                row.about.setStringValue(&NSString::from_str(about));
+            }
+            row.allow.setHidden(!allow);
+        }
         let Ivars {
-            card,
-            done,
-            list,
-            help,
-            ..
+            card, done, list, ..
         } = self.ivars();
-        done.setHidden(missing);
-        list.setHidden(!missing);
-        help.setHidden(!refused);
-        let height = match (missing, refused) {
-            (false, _) => SHORT,
-            (true, false) => 2.0 * TALL,
-            (true, true) => 2.0 * TALL + SHORT,
-        };
+        let all = state.iter().all(|(granted, _)| *granted);
+        done.setHidden(!all);
+        list.setHidden(all);
+        let height = if all { SHORT } else { 2.0 * TALL };
         let changed = card.frame().size.height != height;
         card.setFrameSize(CGSize::new(INNER, height));
         card.setNeedsDisplay(true);
         changed
     }
 }
+
+const FOR_PICTURES: &str = "To take pictures. Jhotpot does not record sound.";
+const TURNED_ON: &str = "Turned it on? Reopen Jhotpot to finish.";
