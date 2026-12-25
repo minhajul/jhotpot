@@ -1,4 +1,4 @@
-//! The stack of captures at the side of the window: cards that lie on each other, newest on top.
+//! The stack of captures at the side of the window: one card below the other, newest on top.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -27,8 +27,8 @@ use crate::stitch::Frame;
 pub const STACK_WIDTH: f64 = 176.0;
 const MARGIN: f64 = 14.0;
 const CARD: CGSize = CGSize::new(STACK_WIDTH - 2.0 * MARGIN, 104.0);
-/// How far the next card sticks out below. Less than a card, so that they lie on each other.
-const STEP: f64 = 90.0;
+/// From one card to the next, with a gap so that none covers another, also when it is selected.
+const STEP: f64 = CARD.height + 12.0;
 /// Size of a picture on a card, in pixels.
 pub const THUMBNAIL: (usize, usize) = (CARD.width as usize * 2, CARD.height as usize * 2);
 
@@ -78,21 +78,14 @@ define_class!(
             NSRectFillUsingOperation(dirty, NSCompositingOperation::SourceOver);
             let ivars = self.ivars();
             let entries = ivars.entries.borrow();
-            let selected = |entry: &Entry| ivars.selected.get() == Some(entry.id);
-            let paint = |i: usize, entry: &Entry| {
+            for (i, entry) in entries.iter().enumerate() {
                 if CGRectIntersectsRect(CGRectInset(card(i), -4.0, -4.0), dirty) {
                     let picture = ivars.pictures.borrow().get(&entry.id).cloned();
-                    // The top of a page says most about it, so it starts below the card above.
-                    let covered = i > 0 && !selected(entry);
-                    let covered = if covered { CARD.height - STEP } else { 0.0 };
                     let text = entry.saved.map_or("Not saved".into(), |time| self.when(time));
-                    paint_card(card(i), &text, picture.as_ref(), covered, selected(entry));
+                    let selected = ivars.selected.get() == Some(entry.id);
+                    paint_card(card(i), &text, picture.as_ref(), selected);
                 }
-            };
-            // From the bottom of the stack to the top, with the selected card in front.
-            let all = entries.iter().enumerate();
-            all.clone().rev().for_each(|(i, entry)| paint(i, entry));
-            all.filter(|(_, e)| selected(e)).for_each(|(i, entry)| paint(i, entry));
+            }
         }
 
         #[unsafe(method(mouseDown:))]
@@ -141,15 +134,9 @@ fn card(index: usize) -> CGRect {
     CGRect::new(CGPoint::new(MARGIN, MARGIN + index as f64 * STEP), CARD)
 }
 
-fn paint_card(
-    rect: CGRect,
-    text: &str,
-    picture: Option<&Arc<Frame>>,
-    covered: f64,
-    selected: bool,
-) {
+fn paint_card(rect: CGRect, text: &str, picture: Option<&Arc<Frame>>, selected: bool) {
     let shape = look::rounded(rect, 9.0);
-    // A soft edge, so that the card stands out from the one below it.
+    // A soft edge, so that a white page stands out from the background.
     NSColor::blackColor().colorWithAlphaComponent(0.18).set();
     look::rounded(CGRectInset(rect, -1.5, -1.5), 10.5).fill();
     NSColor::controlBackgroundColor().set();
@@ -159,10 +146,9 @@ fn paint_card(
         shape.addClip();
         // The full width, from the top.
         let height = rect.size.width * picture.height as f64 / picture.width as f64;
-        let origin = CGPoint::new(rect.origin.x, rect.origin.y + covered);
         draw_frame(
             picture,
-            CGRect::new(origin, CGSize::new(rect.size.width, height)),
+            CGRect::new(rect.origin, CGSize::new(rect.size.width, height)),
         );
         context.restoreGraphicsState();
     }
@@ -172,8 +158,7 @@ fn paint_card(
         edge.setLineWidth(3.0);
         edge.stroke();
     }
-    // Low on the card, but where neither the one above nor a selected one below covers it.
-    look::draw_pill(text, CGPoint::new(rect.mid().x, rect.max().y - 28.0));
+    look::draw_pill(text, CGPoint::new(rect.mid().x, rect.max().y - 20.0));
 }
 
 impl StackView {
@@ -204,17 +189,10 @@ impl StackView {
     fn entry_at(&self, event: &NSEvent) -> Option<usize> {
         let p = self.convertPoint_fromView(event.locationInWindow(), None);
         let entries = self.ivars().entries.borrow();
-        // Where two lie on each other, the selected card is in front, then the upper one.
-        let hit = |(i, _): &(usize, &Entry)| CGRectContainsPoint(card(*i), p);
-        let hits: Vec<usize> = entries
-            .iter()
-            .enumerate()
-            .filter(hit)
-            .map(|h| h.1.id)
-            .collect();
-        let selected = self.ivars().selected.get();
-        let front = hits.iter().find(|&&id| Some(id) == selected);
-        front.or(hits.first()).copied()
+        let mut cards = entries.iter().enumerate();
+        cards
+            .find(|(i, _)| CGRectContainsPoint(card(*i), p))
+            .map(|(_, entry)| entry.id)
     }
 
     fn context_menu(&self, event: &NSEvent) -> Option<Retained<NSMenu>> {
