@@ -430,7 +430,7 @@ fn capture_page(mtm: MainThreadMarker) {
             _ if stop_flag().is_none_or(|stop| stop.load(Ordering::Relaxed)) => {
                 finish(mtm, Ok(None));
             }
-            Some(area) => scroll_page(mtm, window, area),
+            Some(area) => scroll_page(mtm, window, area, true),
             None => {
                 let hint = "Drag over the part that scrolls. Press Esc to cancel.";
                 show_overlay(mtm, hint, move |mtm, selection| {
@@ -440,14 +440,15 @@ fn capture_page(mtm: MainThreadMarker) {
                     // Use the window that was marked, even if another one was active.
                     let windows = target::windows();
                     let marked = target::front_at(&windows, area.mid()).unwrap_or(&window);
-                    scroll_page(mtm, marked.clone(), area);
+                    scroll_page(mtm, marked.clone(), area, false);
                 });
             }
         });
     });
 }
 
-fn scroll_page(mtm: MainThreadMarker, window: Window, area: CGRect) {
+/// `found` means that Jhotpot found the area, and not the user.
+fn scroll_page(mtm: MainThreadMarker, window: Window, area: CGRect, found: bool) {
     let area = target::intersection(area, window.bounds);
     let Some((delegate, stop)) = app(|a| a.delegate.clone()).zip(stop_flag()) else {
         return;
@@ -470,7 +471,7 @@ fn scroll_page(mtm: MainThreadMarker, window: Window, area: CGRect) {
                 });
             });
         };
-        let result = page::capture(&window, area, panel_frame, &stop, slow, &progress);
+        let result = page::capture(&window, area, found, panel_frame, &stop, slow, &progress);
         on_main(move |mtm| finish(mtm, result));
     });
 }
