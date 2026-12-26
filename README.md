@@ -185,14 +185,17 @@ version releases nothing.
 
 ## Uninstall
 
-Turn off **Open at login**, quit Jhotpot, and move it to the Trash or run `brew uninstall jhotpot`. To
-remove its permissions and settings too:
+1. Turn off **Open at login** in the settings, and quit Jhotpot.
+2. Move the app to the Trash. If you installed it with Homebrew, run `brew uninstall jhotpot` instead.
+3. To remove its permissions and settings too, run:
 
-```sh
-tccutil reset ScreenCapture com.jhotpot.app
-tccutil reset Accessibility com.jhotpot.app
-defaults delete com.jhotpot.app
-```
+   ```sh
+   tccutil reset ScreenCapture com.jhotpot.app
+   tccutil reset Accessibility com.jhotpot.app
+   defaults delete com.jhotpot.app
+   ```
+
+The pictures you saved stay until you delete them.
 
 ## License
 
