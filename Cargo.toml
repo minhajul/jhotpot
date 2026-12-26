@@ -1,6 +1,6 @@
 [package]
 name = "jhotpot"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "A very small macOS menu bar app for screenshots, including entire scrolling pages"
 license = "MIT"
