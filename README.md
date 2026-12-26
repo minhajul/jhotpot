@@ -20,11 +20,6 @@ and selections too.
 
 You need a Mac with Apple silicon (M1 or later) and macOS 14 or later.
 
-> [!IMPORTANT]
-> Jhotpot is not registered with Apple, which costs money every year, so Apple has not checked it.
-> Only install it if you trust it, whichever way you choose. The source code is all here, and GitHub
-> builds the app from it.
-
 ### Download
 
 1. Download **[Jhotpot.dmg](https://github.com/minhajul/jhotpot/releases/latest/download/Jhotpot.dmg)**
