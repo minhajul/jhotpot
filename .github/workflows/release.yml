@@ -1,0 +1,91 @@
+# Checks every pull request. After a merge into main, it also releases the version in Cargo.toml,
+# unless that version was released before. So: change the version to release, or leave it.
+name: Release
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# One at a time, so two merges cannot release the same version.
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  release:
+    runs-on: macos-26
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check
+        # A fixed version, because the checks of a newer Rust could refuse code that was fine before.
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt
+          rustup default 1.100.1
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+
+      - name: Look for a new version
+        id: version
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          released=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name')
+          if grep -qxF "v$version" <<< "$released"; then
+            echo "$version is released already."
+          else
+            echo "new=v$version" >> "$GITHUB_OUTPUT"
+          fi
+
+      # With the same certificate for every version, macOS keeps the permissions after an update.
+      # Without these secrets, the app is signed ad hoc, and macOS asks again each time.
+      - name: Get the certificate
+        if: steps.version.outputs.new
+        env:
+          CERTIFICATE: ${{ secrets.CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.CERTIFICATE_PASSWORD }}
+        run: |
+          if [ -z "$CERTIFICATE" ]; then
+            echo "::warning::There is no certificate, so users have to allow the permissions again."
+            exit 0
+          fi
+          keychain=$RUNNER_TEMP/release.keychain-db
+          password=$(uuidgen)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          base64 -D <<< "$CERTIFICATE" > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -f pkcs12 \
+            -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" \
+            "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          identity=$(security find-identity -p codesigning "$keychain" |
+            sed -n 's/^ *1) \([0-9A-F]*\) .*/\1/p' | head -1)
+          # Better no release than one with the wrong signature.
+          [ -n "$identity" ]
+          echo "SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: ./dmg.sh
+
+      - name: Release
+        if: steps.version.outputs.new
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.new }}
+        run: |
+          gh release create "$TAG" dist/Jhotpot.dmg --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "Jhotpot ${TAG#v}" --generate-notes

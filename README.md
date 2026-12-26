@@ -27,8 +27,24 @@ and selections too.
 
 ## Install
 
-There is no download yet, so you build it yourself. You need macOS 14 or later,
-[Rust](https://rustup.rs), and Apple's Command Line Tools (`xcode-select --install`).
+You need a Mac with Apple silicon (M1 or later) and macOS 14 or later.
+
+1. Download **[Jhotpot.dmg](https://github.com/minhajul/jhotpot/releases/latest/download/Jhotpot.dmg)**
+   and open it.
+2. Drag Jhotpot to the Applications folder, and open it from there.
+3. macOS stops it the first time, because Jhotpot is not registered with Apple, which costs money every
+   year. If you trust it, go to **System Settings > Privacy & Security**, scroll down to **Security**,
+   and click **Open Anyway**. The button is there for about an hour after you tried to open the app.
+
+Look for two overlapping squares in the menu bar; there is no Dock icon. The first time, the
+settings open to help you with the [permissions](#permissions).
+
+Jhotpot does not look for updates by itself. To update, quit it, download it again and replace the app.
+
+### Build it yourself
+
+macOS does not stop an app that you built on your own Mac. You need [Rust](https://rustup.rs) and
+Apple's Command Line Tools (`xcode-select --install`).
 
 ```sh
 git clone https://github.com/minhajul/jhotpot.git
@@ -37,9 +53,7 @@ cd jhotpot
 open dist/Jhotpot.app
 ```
 
-Look for two overlapping squares in the menu bar; there is no Dock icon. The first time, the
-settings open to help you with the [permissions](#permissions). To keep the app, move it to your
-Applications folder.
+To keep the app, move it to your Applications folder.
 
 ## Capture
 
@@ -205,6 +219,10 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
+
+**To release a version,** change `version` in `Cargo.toml`, run `cargo build` to update `Cargo.lock`, and
+merge that into `main`. GitHub then tests it, builds it with `dmg.sh`, and adds it to the
+[releases](https://github.com/minhajul/jhotpot/releases). A merge with the same version releases nothing.
 
 Jhotpot is written in Rust on Apple's own frameworks, without a web view or GUI toolkit. The app icon
 comes from `assets/icon.svg`; run `assets/make-icon.sh` after changing it.
