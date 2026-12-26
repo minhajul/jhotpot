@@ -11,9 +11,9 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBackingStoreType, NSButton, NSColor, NSControlStateValueOff, NSControlStateValueOn,
-    NSLineBreakMode, NSModalResponseOK, NSOpenPanel, NSPopUpButton, NSScreen, NSScrollView,
-    NSSwitch, NSTextField, NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSButton, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSLineBreakMode,
+    NSModalResponseOK, NSOpenPanel, NSPopUpButton, NSScreen, NSScrollView, NSSwitch, NSTextField,
+    NSWindow,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -27,7 +27,7 @@ use crate::hotkeys::{self, ACTIONS};
 use crate::look::Card;
 use crate::permissions::{activate, show_error};
 use crate::recorder::{HINT, Recorder};
-use crate::sheet::{GAP, MARGIN, Rows, WIDTH, button, card, heading};
+use crate::sheet::{self, GAP, MARGIN, Rows, WIDTH, button, card, heading};
 use crate::threads::later;
 
 /// What happens to a finished capture.
@@ -337,24 +337,11 @@ impl Controller {
             recorder
         });
 
-        // SAFETY: the designated initializer, called once on a new object. We own the window
-        // through `Retained`, so AppKit must not release it as well.
-        let window = unsafe {
-            let window = NSWindow::initWithContentRect_styleMask_backing_defer(
-                NSWindow::alloc(mtm),
-                CGRect::new(CGPoint::ZERO, CGSize::new(WIDTH, 100.0)),
-                NSWindowStyleMask::Titled
-                    | NSWindowStyleMask::Closable
-                    | NSWindowStyleMask::FullSizeContentView,
-                NSBackingStoreType::Buffered,
-                false,
-            );
-            window.setReleasedWhenClosed(false);
-            window
-        };
-        window.setTitle(ns_string!("Jhotpot Settings"));
-        window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
-        window.setTitlebarAppearsTransparent(true);
+        let window = sheet::window(
+            mtm,
+            ns_string!("Jhotpot Settings"),
+            CGSize::new(WIDTH, 100.0),
+        );
 
         let page = Card::new(mtm, CGSize::ZERO, &NSColor::windowBackgroundColor(), 0.0);
         let heading = heading(

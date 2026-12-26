@@ -4,8 +4,11 @@
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{NSButton, NSColor, NSImageView, NSTextField, NSView};
-use objc2_core_foundation::{CGPoint, CGSize};
+use objc2_app_kit::{
+    NSBackingStoreType, NSButton, NSColor, NSImageView, NSTextField, NSView, NSWindow,
+    NSWindowStyleMask, NSWindowTitleVisibility,
+};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::NSString;
 
 use crate::look::{self, Card};
@@ -21,6 +24,29 @@ pub const INNER: f64 = WIDTH - 2.0 * MARGIN;
 /// Heights of a row with an explanation and of one without.
 pub const TALL: f64 = 62.0;
 pub const SHORT: f64 = 46.0;
+
+/// A window without a visible title bar, for a heading and cards. Closing it keeps it.
+pub fn window(mtm: MainThreadMarker, title: &NSString, size: CGSize) -> Retained<NSWindow> {
+    // SAFETY: the designated initializer, called once on a new object. We own the window through
+    // `Retained`, so AppKit must not release it as well.
+    let window = unsafe {
+        let window = NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            CGRect::new(CGPoint::ZERO, size),
+            NSWindowStyleMask::Titled
+                | NSWindowStyleMask::Closable
+                | NSWindowStyleMask::FullSizeContentView,
+            NSBackingStoreType::Buffered,
+            false,
+        );
+        window.setReleasedWhenClosed(false);
+        window
+    };
+    window.setTitle(title);
+    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    window.setTitlebarAppearsTransparent(true);
+    window
+}
 
 /// The symbol with a title beside it, and an introduction below. Its height is where the first card goes.
 pub fn heading(mtm: MainThreadMarker, title: &str, intro: &str) -> Retained<Card> {
