@@ -154,6 +154,43 @@ const SKIPPED_ROLES: [&str; 10] = [
 struct Areas {
     web: Option<CGRect>,
     scroll: Option<CGRect>,
+    /// Everything else, because toolbars can lie on top of a page.
+    others: Vec<CGRect>,
+}
+
+impl Areas {
+    /// Where the page can be seen: below the toolbars that cover its upper edge.
+    fn visible(&self, area: CGRect) -> CGRect {
+        below_bars(area, &self.others)
+    }
+}
+
+/// Cuts off the upper part of `area` that is under bars. In Safari and other apps, pages continue
+/// under a see-through toolbar, and there can be several bars below each other.
+fn below_bars(area: CGRect, others: &[CGRect]) -> CGRect {
+    /// Bars may be a point apart.
+    const GAP: f64 = 2.0;
+    let mut bars: Vec<CGRect> = others
+        .iter()
+        .copied()
+        .filter(|bar| {
+            let shared = intersection(*bar, area).size;
+            shared.width >= area.size.width * 0.6 && bar.size.height <= area.size.height * 0.25
+        })
+        .collect();
+    bars.sort_by(|a, b| a.min().y.total_cmp(&b.min().y));
+    let mut top = area.min().y;
+    for bar in bars {
+        if bar.min().y <= top + GAP {
+            top = top.max(bar.max().y);
+        }
+    }
+    // That much is not a bar.
+    if top - area.min().y > area.size.height / 3.0 {
+        return area;
+    }
+    let size = CGSize::new(area.size.width, area.max().y - top);
+    CGRect::new(CGPoint::new(area.min().x, top), size)
 }
 
 /// Searches a window breadth first for the largest visible web page and scroll area.
@@ -166,8 +203,11 @@ fn search(window: &AXUIElement, bounds: CGRect) -> Areas {
     };
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut found = Areas::default();
-    let mut queue = VecDeque::from([(elements(window, "AXChildren"), bounds)]);
-    while let Some((children, clip)) = queue.pop_front() {
+    // With each group of children goes what is visible of their parent, and the scroll areas around
+    // it: the outermost one, and how many there are.
+    let none = None::<(CGRect, usize)>;
+    let mut queue = VecDeque::from([(elements(window, "AXChildren"), bounds, none)]);
+    while let Some((children, clip, around)) = queue.pop_front() {
         for child in children {
             if Instant::now() > deadline {
                 return found;
@@ -175,22 +215,38 @@ fn search(window: &AXUIElement, bounds: CGRect) -> Areas {
             let Some(role) = attribute::<CFString>(&child, "AXRole").map(|r| r.to_string()) else {
                 continue;
             };
-            if SKIPPED_ROLES.contains(&role.as_str()) {
+            let skipped = SKIPPED_ROLES.contains(&role.as_str());
+            if skipped && around.is_some() {
                 continue;
             }
             // A page can report its full height, so clip everything to what contains it.
             // Elements without a useful frame do not clip.
             let visible = frame(&child).map(|f| intersection(f, clip));
+            let mut inside = around;
             match role.as_str() {
                 "AXWebArea" => {
-                    keep_larger(&mut found.web, visible.unwrap_or(clip));
+                    // Every page has a scroll area of its own. One more around that is what scrolls,
+                    // such as a mail conversation with a page for each message.
+                    let page = match around {
+                        Some((outermost, 2..)) => outermost,
+                        _ => visible.unwrap_or(clip),
+                    };
+                    keep_larger(&mut found.web, page);
                     continue;
                 }
-                "AXScrollArea" => keep_larger(&mut found.scroll, visible.unwrap_or(clip)),
+                "AXScrollArea" => {
+                    let area = visible.unwrap_or(clip);
+                    keep_larger(&mut found.scroll, area);
+                    inside = Some(around.map_or((area, 1), |(outer, n)| (outer, n + 1)));
+                }
+                _ if around.is_none() => found.others.extend(visible),
                 _ => {}
             }
+            if skipped {
+                continue;
+            }
             let clip = visible.filter(|&v| large(v)).unwrap_or(clip);
-            queue.push_back((elements(&child, "AXChildren"), clip));
+            queue.push_back((elements(&child, "AXChildren"), clip, inside));
         }
     }
     found
@@ -231,24 +287,34 @@ fn is_one_of(window: &Window, bundle_ids: &[&str]) -> bool {
 }
 
 pub fn is_browser(window: &Window) -> bool {
-    is_one_of(window, &CHROMIUM_BROWSERS) || is_one_of(window, &OTHER_BROWSERS)
+    is_one_of(window, &CHROMIUM_BROWSERS) || says_where_the_page_is(window)
+}
+
+/// Whether the place of a page in this app moves while it scrolls. Then it tells exactly where the
+/// page starts, but only at the top.
+pub fn says_where_the_page_is(window: &Window) -> bool {
+    is_one_of(window, &OTHER_BROWSERS)
 }
 
 /// The main scrollable area of a window: the largest web page if there is one, otherwise the
 /// largest scroll area. Talks to the other app, so call it from a worker thread.
 pub fn find_scroll_area(window: &Window) -> Option<CGRect> {
     let found = find_areas(window)?;
-    found.web.or(found.scroll)
+    let area = found.web.or(found.scroll)?;
+    Some(found.visible(area))
 }
 
 /// The visible part of the web page in a window. Call it from a worker thread.
 pub fn find_web_page(window: &Window) -> Option<CGRect> {
-    find_areas(window)?.web
+    let found = find_areas(window)?;
+    Some(found.visible(found.web?))
 }
 
 /// Chromium waits for two seconds before it starts to describe its pages, and needs some time to
 /// do so on large ones.
 const PAGE_WAIT: Duration = Duration::from_secs(6);
+/// Other browsers do so by themselves, but the first answers can come before the page is ready.
+const SHORT_WAIT: Duration = Duration::from_secs(2);
 
 fn find_areas(window: &Window) -> Option<Areas> {
     // SAFETY: creating the elements has no preconditions. The timeout applies to all elements
@@ -277,6 +343,15 @@ fn find_areas(window: &Window) -> Option<Areas> {
     if found.web.is_some() {
         return Some(found);
     }
+    let wait = |found: &mut Areas, limit: Duration| {
+        let deadline = Instant::now() + limit;
+        while found.web.is_none() && Instant::now() < deadline {
+            sleep(Duration::from_millis(250));
+            if let Some(ax_window) = find_window() {
+                *found = search(&ax_window, window.bounds);
+            }
+        }
+    };
     // Chromium only describes its pages when asked. Browsers have a switch for assistive apps, and
     // may report an error although it worked. Electron apps have their own switch.
     let switch = if is_one_of(window, &CHROMIUM_BROWSERS) {
@@ -285,15 +360,12 @@ fn find_areas(window: &Window) -> Option<Areas> {
     } else if set_flag(&app, "AXManualAccessibility", true) {
         "AXManualAccessibility"
     } else {
+        if is_browser(window) {
+            wait(&mut found, SHORT_WAIT);
+        }
         return Some(found);
     };
-    let deadline = Instant::now() + PAGE_WAIT;
-    while found.web.is_none() && Instant::now() < deadline {
-        sleep(Duration::from_millis(250));
-        if let Some(ax_window) = find_window() {
-            found = search(&ax_window, window.bounds);
-        }
-    }
+    wait(&mut found, PAGE_WAIT);
     // It makes the browser slower, so do not leave it on. But do for a minute, because the next
     // capture is quick then.
     let pid = window.pid;
@@ -304,4 +376,50 @@ fn find_areas(window: &Window) -> Option<Areas> {
         set_flag(&app, switch, false);
     });
     Some(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> CGRect {
+        CGRect::new(CGPoint::new(x, y), CGSize::new(width, height))
+    }
+
+    #[test]
+    fn a_page_starts_below_the_bars_on_top_of_it() {
+        let page = rect(100.0, 50.0, 1000.0, 700.0);
+        let toolbar = rect(100.0, 50.0, 1000.0, 52.0);
+        let tabs = rect(100.0, 102.0, 1000.0, 36.0);
+        let below = |top: f64| rect(100.0, top, 1000.0, 750.0 - top);
+        assert_eq!(below_bars(page, &[]), page);
+        assert_eq!(below_bars(page, &[toolbar]), below(102.0));
+        // In any order, and also if it starts higher than the page.
+        let high = rect(0.0, 20.0, 1200.0, 60.0);
+        assert_eq!(below_bars(page, &[tabs, toolbar]), below(138.0));
+        assert_eq!(below_bars(page, &[high]), below(80.0));
+    }
+
+    #[test]
+    fn what_is_not_a_bar_on_top_changes_nothing() {
+        let page = rect(100.0, 50.0, 1000.0, 700.0);
+        for other in [
+            // The window, a sidebar, a button, something in the middle, a toolbar that ends where
+            // the page starts, and one at the bottom.
+            rect(100.0, 50.0, 1000.0, 700.0),
+            rect(100.0, 50.0, 250.0, 700.0),
+            rect(110.0, 60.0, 30.0, 30.0),
+            rect(100.0, 300.0, 1000.0, 40.0),
+            rect(100.0, 0.0, 1000.0, 50.0),
+            rect(100.0, 710.0, 1000.0, 40.0),
+        ] {
+            assert_eq!(below_bars(page, &[other]), page, "{other:?}");
+        }
+        // Too much of the page.
+        let bars = [
+            rect(100.0, 50.0, 1000.0, 170.0),
+            rect(100.0, 220.0, 1000.0, 170.0),
+        ];
+        assert_eq!(below_bars(page, &bars), page);
+    }
 }

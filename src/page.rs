@@ -1,5 +1,6 @@
 //! Captures an entire page: scroll, wait, take a picture, join, repeat. Runs on a worker thread.
 
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,7 +16,9 @@ use objc2_core_graphics::{
 
 use crate::capture::{Camera, CaptureError, PixelRect, Shot};
 use crate::scrollbar;
-use crate::stitch::{Frame, Step, Stitcher, changed_share};
+use crate::stitch::{
+    Frame, Step, Stitcher, change, changed_share, fill_corners, scrolling_columns,
+};
 use crate::target::{self, Window};
 use crate::thumbnail::Thumbnail;
 
@@ -160,6 +163,16 @@ trait View {
     fn check(&self, aim: usize) -> Result<(), &'static str>;
     /// Whether the user is about to press Stop and must not lose the pointer.
     fn wants_pause(&self) -> bool;
+    /// The page is at its top. Returns whether that shows it in a better place than before.
+    fn at_top(&mut self) -> bool {
+        false
+    }
+    /// Whether lists beside the part that scrolls are to be left out.
+    fn leaves_out_sides(&self) -> bool {
+        false
+    }
+    /// From now on, shows only these columns of what it shows now.
+    fn narrow(&mut self, _columns: Range<usize>) {}
 }
 
 /// Usually the middle works. If it is over something that does not scroll the page, such as a map
@@ -201,6 +214,9 @@ impl Pace {
 /// What was joined before is still good.
 const NO_PICTURE: &str = "Stopped early: macOS did not deliver the next picture.";
 
+const NO_MATCH: &str = "Stopped early: the next part could not be matched reliably. \
+                        What is shown is correct.";
+
 const NORMAL: Pace = Pace::new(300, 0, 500, 1500);
 const SLOW: Pace = Pace::new(1500, 700, 3000, 6000);
 
@@ -212,6 +228,8 @@ struct LiveView<'a> {
     scroller: Scroller,
     area: CGRect,
     panel: CGRect,
+    /// Jhotpot found the area, not the user.
+    found: bool,
 }
 
 impl LiveView<'_> {
@@ -241,6 +259,43 @@ impl View for LiveView<'_> {
     fn wants_pause(&self) -> bool {
         self.scroller.user_moved_pointer() && CGRectContainsPoint(self.panel, pointer_position())
     }
+
+    fn at_top(&mut self) -> bool {
+        if !self.found || !target::says_where_the_page_is(self.window) {
+            return false;
+        }
+        let Some(now) = target::find_scroll_area(self.window) else {
+            return false;
+        };
+        let (old, new) = (self.area, target::intersection(self.area, now));
+        let lower = new.min().y - old.min().y;
+        // Only the upper edge can be wrong, by the height of some bars.
+        let fits = new.size.width == old.size.width && new.max().y == old.max().y;
+        if !fits || lower < 1.0 || lower > old.size.height / 3.0 {
+            return false;
+        }
+        match crop_for(&self.camera, self.window, new) {
+            Ok(crop) => {
+                self.crop = crop;
+                self.area = new;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn leaves_out_sides(&self) -> bool {
+        // A website is wanted as it is.
+        self.found && !target::is_browser(self.window)
+    }
+
+    fn narrow(&mut self, columns: Range<usize>) {
+        let left = columns.start as f64 / self.camera.scale;
+        self.crop.x += columns.start;
+        self.crop.width = columns.len();
+        self.area.origin.x += left;
+        self.area.size.width = columns.len() as f64 / self.camera.scale;
+    }
 }
 
 /// Part of the window's picture that shows `area`.
@@ -255,13 +310,14 @@ pub fn crop_for(camera: &Camera, window: &Window, area: CGRect) -> Result<PixelR
 }
 
 /// Captures the scrollable `area` of `window`, which must be inside it, from top to bottom until
-/// `stop` is set. Returns `None` if stopped before anything was captured.
+/// `stop` is set. `found` means that Jhotpot found the area, and not the user. Returns `None` if stopped before anything was captured.
 ///
 /// Scrolling pauses while the user has the pointer on the progress `panel`: the pointer is borrowed
 /// for a moment on every scroll, and a click on Stop would miss.
 pub fn capture(
     window: &Window,
     area: CGRect,
+    found: bool,
     panel: CGRect,
     stop: &AtomicBool,
     slow: bool,
@@ -278,6 +334,7 @@ pub fn capture(
         scroller: Scroller::new(area, window.bounds),
         area,
         panel,
+        found,
     };
     let pace = if slow { SLOW } else { NORMAL };
     join_page(&mut view, scale, pace, stop, progress)
@@ -316,6 +373,36 @@ fn settled(
     }
 }
 
+/// Returns the first view of the page, or `None` if stopped before.
+fn go_to_top(
+    page: &mut dyn View,
+    scrollbar: usize,
+    pace: Pace,
+    stop: &AtomicBool,
+) -> Result<Option<Rc<Frame>>, CaptureError> {
+    let mut view = settled(page, None, scrollbar, pace, stop)?;
+    // One big scroll is enough for most apps, but some limit the distance per event. Do not go on
+    // for long: chats load older content forever, and animated pages never look the same.
+    for _ in 0..4 {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        page.check(0)?;
+        page.scroll(0, 50_000);
+        let next = settled(page, Some(&view), scrollbar, pace, stop)?;
+        let at_top = changed_share(&view, &next, scrollbar) <= RESTLESS;
+        view = next;
+        if at_top {
+            break;
+        }
+    }
+    Ok((!stop.load(Ordering::Relaxed)).then_some(view))
+}
+
+/// Pages can change while they scroll, so that nothing matches for a while. This is how many views to
+/// go on for, in the hope that something matches again.
+const MAX_UNMATCHED: usize = 12;
+
 /// Scrolls through a page from top to bottom and joins what it sees.
 fn join_page(
     page: &mut dyn View,
@@ -326,25 +413,33 @@ fn join_page(
 ) -> Result<Option<Shot>, CaptureError> {
     let scrollbar = (SCROLLBAR * scale) as usize;
     let stopped = || stop.load(Ordering::Relaxed);
-    let mut aim = 0;
-    let mut view = settled(page, None, scrollbar, pace, stop)?;
-    // One big scroll is enough for most apps, but some limit the distance per event. Do not go on
-    // for long: chats load older content forever, and animated pages never look the same.
-    for _ in 0..4 {
-        if stopped() {
-            return Ok(None);
-        }
-        page.check(aim)?;
-        page.scroll(aim, 50_000);
-        let next = settled(page, Some(&view), scrollbar, pace, stop)?;
-        let at_top = changed_share(&view, &next, scrollbar) <= RESTLESS;
-        view = next;
-        if at_top {
-            break;
-        }
-    }
-    if stopped() {
+    let Some(mut view) = go_to_top(page, scrollbar, pace, stop)? else {
         return Ok(None);
+    };
+    if page.at_top() {
+        view = settled(page, None, scrollbar, pace, stop)?;
+    }
+    let mut aim = 0;
+    if page.leaves_out_sides() {
+        // See what moves. Some apps ignore the first scroll in the other direction.
+        for try_aim in [0, 0, 1, 2] {
+            aim = try_aim;
+            page.check(aim)?;
+            page.scroll(aim, -(view.height as f64 / scale * STEP) as i32);
+            let next = settled(page, Some(&view), scrollbar, pace, stop)?;
+            if stopped() || changed_share(&view, &next, scrollbar) > SAME {
+                if let Some(columns) = scrolling_columns(&view, &next, scrollbar) {
+                    page.narrow(columns);
+                    // The places to scroll at are in that part now.
+                    aim = 0;
+                }
+                break;
+            }
+        }
+        let Some(top) = go_to_top(page, scrollbar, pace, stop)? else {
+            return Ok(None);
+        };
+        view = top;
     }
 
     let mut stitcher = Stitcher::new(scrollbar, MAX_HEIGHT);
@@ -352,7 +447,11 @@ fn join_page(
     let mut problem = None;
     let mut moved = false;
     let mut unchanged = 0;
+    // How much of the width moves with the page.
+    let mut page_width = 0;
     let mut bounces = 0;
+    // Views in a row that were joined without a match.
+    let mut unmatched = 0;
     let view_height = view.height;
     let mut thumbnail = Thumbnail::new(view.width, THUMBNAIL_WIDTH);
     let mut top = 0;
@@ -393,11 +492,25 @@ fn join_page(
             problem = Some(NO_PICTURE);
             break;
         };
+        let changed = change(&view, &next);
+        let width = changed.as_ref().map_or(0, |change| change.columns.len());
         view = next;
         if stopped() {
             break;
         }
-        let mut step = stitcher.push(Rc::clone(&view), expected);
+        // Scrolling can move something else: a box in the page, or a list beside it.
+        let boxed = changed.is_some_and(|change| change.boxed);
+        let mut step = if boxed || aim > 0 && width * 2 < page_width {
+            Step::Unchanged
+        } else {
+            stitcher.push(Rc::clone(&view), expected)
+        };
+        // Trying again did not help just before, so go on right away.
+        let mut by_distance = false;
+        if step == Step::NoMatch && unmatched > 0 && unmatched < MAX_UNMATCHED {
+            step = stitcher.push_unmatched(Rc::clone(&view), expected);
+            by_distance = true;
+        }
         // Go back up a bit for a larger overlap, which also gives late content time to load.
         let mut left = distance;
         for back in [distance * 2 / 5, distance * 7 / 20] {
@@ -411,6 +524,15 @@ fn join_page(
             };
             view = next;
             step = stitcher.push(Rc::clone(&view), (left as f64 * scale) as usize);
+        }
+        if step == Step::NoMatch && unmatched == 0 {
+            step = stitcher.push_unmatched(Rc::clone(&view), (left as f64 * scale) as usize);
+            by_distance = true;
+        }
+        if by_distance {
+            unmatched += 1;
+        } else if !stitcher.is_unproven() {
+            unmatched = 0;
         }
         if stopped() {
             break;
@@ -433,6 +555,7 @@ fn join_page(
             Step::Started | Step::Appended(_) => {
                 moved = true;
                 unchanged = 0;
+                page_width = page_width.max(width);
             }
             Step::Unchanged => {
                 // The end, unless the scrolling went to something else under the pointer, such as a
@@ -442,6 +565,10 @@ fn join_page(
                 aim = (aim + 1) % AIMS.len();
                 // A blank view looks the same while it moves.
                 done = unchanged >= if stitcher.is_blank() { 5 } else { AIMS.len() };
+                // Something moves, so it only may be the end.
+                if done && unmatched > 0 {
+                    problem = Some(NO_MATCH);
+                }
             }
             Step::Back(_) => {
                 // The end of the page bounced. Once may also be something else.
@@ -449,10 +576,7 @@ fn join_page(
                 done = bounces >= 2;
             }
             Step::NoMatch => {
-                problem = Some(
-                    "Stopped early: the next part could not be matched reliably. \
-                     What is shown is correct.",
-                );
+                problem = Some(NO_MATCH);
                 done = true;
             }
             Step::Full => {
@@ -463,8 +587,17 @@ fn join_page(
         map = report(&stitcher);
     }
 
+    if stitcher.drop_unproven() {
+        problem = problem.or(Some(NO_MATCH));
+        map = report(&stitcher);
+    }
     let notes = stitcher.notes();
     let mut messages: Vec<&str> = problem.into_iter().collect();
+    if notes.unmatched {
+        messages.push(
+            "Parts of the page changed while it scrolled. They were joined by distance, so check them.",
+        );
+    }
     if stopped() {
         messages.push("Stopped before the end of the page.");
     }
@@ -480,12 +613,15 @@ fn join_page(
         None
     };
     let note = (!messages.is_empty()).then(|| messages.join(" "));
-    Ok(stitcher.finish().map(|frame| Shot {
-        frame: Arc::new(frame),
-        scale,
-        note,
-        remark,
-        map: Some(map),
+    Ok(stitcher.finish().map(|mut frame| {
+        fill_corners(&mut frame);
+        Shot {
+            frame: Arc::new(frame),
+            scale,
+            note,
+            remark,
+            map: Some(map),
+        }
     }))
 }
 

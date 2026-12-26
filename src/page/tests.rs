@@ -82,6 +82,14 @@ struct FakeView {
     bouncing: usize,
     /// Shows a scrollbar over the page while it scrolls.
     scrollbar: bool,
+    /// Rows of the page that look different in every picture.
+    restless: Range<usize>,
+    /// Width of a list at the left that stays in place, or scrolls by itself at the last aim.
+    list: usize,
+    list_top: usize,
+    list_scrolls: bool,
+    /// The columns that are shown, if the capture may choose them.
+    columns: Option<Range<usize>>,
 }
 
 impl FakeView {
@@ -107,6 +115,11 @@ impl FakeView {
             bounce: 0,
             bouncing: 0,
             scrollbar: false,
+            restless: 0..0,
+            list: 0,
+            list_top: 0,
+            list_scrolls: false,
+            columns: None,
         }
     }
 
@@ -170,15 +183,40 @@ impl View for Stoppable<'_> {
             let value = (v.pictures * 67 % 200) as u8;
             fill(&mut data, 100, VIEW / 2, 120, v.animated, value);
         }
+        let mut state = 0x9E37_79B9 * (v.pictures as u64 + 1);
+        for y in v.restless.clone() {
+            if !(v.top..v.top + VIEW).contains(&y) {
+                continue;
+            }
+            for x in (0..W).step_by(8) {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                fill(&mut data, x, y - v.top, 8, 1, (state >> 33) as u8);
+            }
+        }
+        if v.list > 0 {
+            let list = page(VIEW * 4);
+            for y in 0..VIEW {
+                let from = ((v.list_top + y) * W + 20) * 4;
+                let row = &mut data[y * W * 4..][..v.list * 4];
+                row.copy_from_slice(&list[from..from + v.list * 4]);
+            }
+            fill(&mut data, v.list, 0, 2, VIEW, 90);
+        }
         if v.scrollbar && v.scrolls > 0 {
             let length = VIEW * VIEW * W * 4 / v.page.len();
             let y = v.top * (VIEW - length) / v.last_top().max(1);
             fill(&mut data, W - 9, y, 7, length, 125);
         }
-        Ok(Frame {
+        let frame = Frame {
             width: W,
             height: VIEW,
             data,
+        };
+        Ok(match &v.columns {
+            Some(columns) => frame.crop(columns.start, 0, columns.len(), VIEW),
+            None => frame,
         })
     }
 
@@ -189,6 +227,11 @@ impl View for Stoppable<'_> {
             self.stop.store(true, Ordering::Relaxed);
         }
         if aim < v.dead_aims {
+            return;
+        }
+        if v.list_scrolls && aim == AIMS.len() - 1 {
+            let top = v.list_top as i64 - points as i64;
+            v.list_top = top.clamp(0, VIEW as i64 * 3) as usize;
             return;
         }
         let points = (points as f64 * v.accuracy) as i64;
@@ -203,6 +246,14 @@ impl View for Stoppable<'_> {
             return Err("Stopped early: the window was closed or hidden.");
         }
         Ok(())
+    }
+
+    fn leaves_out_sides(&self) -> bool {
+        self.view.columns.is_some()
+    }
+
+    fn narrow(&mut self, columns: Range<usize>) {
+        self.view.columns = Some(columns);
     }
 
     fn wants_pause(&self) -> bool {
@@ -367,4 +418,79 @@ fn no_scrollbar_in_the_picture() {
     let (frame, note) = view.run();
     assert_eq!((frame.height, note.as_str()), (2100, ""));
     assert!(frame.data == page);
+}
+
+#[test]
+fn goes_on_after_a_part_that_changes_all_the_time() {
+    let all = page(3000);
+    let mut view = FakeView::new(all.clone());
+    view.restless = 900..1700;
+    let (frame, note) = view.run();
+    assert_eq!(frame.height, 3000, "{note}");
+    assert!(note.contains("changed while it scrolled"), "{note}");
+    assert_shows(&frame, &all, 0..900);
+    assert_shows(&frame, &all, 1700..3000);
+}
+
+#[test]
+fn does_not_guess_how_a_page_ends() {
+    let all = page(2000);
+    let mut view = FakeView::new(all.clone());
+    view.restless = 900..2000;
+    let (frame, note) = view.run();
+    assert!(note.contains("Stopped early"), "{note}");
+    assert!(!note.contains("changed"), "{note}");
+    assert!((900..1300).contains(&frame.height), "{}", frame.height);
+    assert_shows(&frame, &all, 0..900);
+}
+
+#[test]
+fn does_not_go_on_if_the_distance_was_wrong_before() {
+    let mut view = FakeView::new(page(3000));
+    view.restless = 900..1700;
+    view.accuracy = 0.8;
+    let (frame, note) = view.run();
+    assert!(
+        frame.height < 1300 && note.contains("Stopped early"),
+        "{note}"
+    );
+}
+
+#[test]
+fn a_list_beside_the_page_is_not_more_page() {
+    let mut view = FakeView::new(page(1500));
+    (view.list, view.list_scrolls) = (90, true);
+    let (frame, note) = view.run();
+    assert_eq!(frame.height, 1500, "{note}");
+}
+
+#[test]
+fn leaves_out_a_list_beside_the_page() {
+    let all = page(1700);
+    let mut view = FakeView::new(all.clone());
+    (view.list, view.columns) = (90, Some(0..W));
+    let (frame, note) = view.run();
+    assert_eq!((frame.height, note.as_str()), (1700, ""));
+    // Nothing of the list, and all of the page.
+    let start = W - frame.width;
+    assert!((90..=92).contains(&start), "{start}");
+    for y in 0..1700 {
+        let row = &all[(y * W + start + 2) * 4..][..(W - start - 2 - SCROLLBAR as usize) * 4];
+        assert_eq!(&frame.row(y)[8..][..row.len()], row, "row {y}");
+    }
+}
+
+#[test]
+fn a_page_without_a_list_keeps_its_width() {
+    let all = page(1200);
+    let mut view = FakeView::new(all.clone());
+    view.columns = Some(0..W);
+    let (frame, note) = view.run();
+    assert_eq!(
+        (frame.width, frame.height, note.as_str()),
+        (W, 1200, ""),
+        "{:?}",
+        view.columns
+    );
+    assert_shows(&frame, &all, 0..1200);
 }

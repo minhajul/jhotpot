@@ -10,6 +10,7 @@
 //! be part of the run. The header survives once (from the first frame) and the footer once (from
 //! the last frame).
 
+use std::ops::Range;
 use std::rc::Rc;
 
 /// Tightly packed 8-bit BGRA pixels, top row first.
@@ -71,6 +72,8 @@ pub struct Notes {
     pub estimated: bool,
     /// Something was moving by itself where two frames were joined, so it may not fit exactly.
     pub moving: bool,
+    /// Frames were joined by the scroll distance alone, because their content did not match.
+    pub unmatched: bool,
 }
 
 const BANDS: usize = 24;
@@ -360,13 +363,7 @@ impl Pair<'_> {
     }
 
     /// Finds the offset in `range`, considering only the bands in `mask`.
-    fn search(
-        &self,
-        range: std::ops::Range<usize>,
-        hint: usize,
-        mask: u32,
-        sticky: Sticky,
-    ) -> Search {
+    fn search(&self, range: Range<usize>, hint: usize, mask: u32, sticky: Sticky) -> Search {
         let mut candidates: Vec<Candidate> = range
             .filter_map(|d| self.evaluate(d, hint, mask, sticky))
             .collect();
@@ -506,7 +503,7 @@ impl Pair<'_> {
         let votes: Vec<(u32, u32)> = (0..h - MIN_RUN)
             .map(|d| if d == 0 { (0, 0) } else { count(d) })
             .collect();
-        let most = |distances: std::ops::Range<usize>, except: Option<usize>| {
+        let most = |distances: Range<usize>, except: Option<usize>| {
             distances
                 .filter(|&d| enough(&votes[d]) && except.is_none_or(|e| d.abs_diff(e) > 3))
                 .map(|d| (d, share(votes[d])))
@@ -683,13 +680,38 @@ impl Pair<'_> {
         let notes = Notes {
             fixed_side: is_stuck,
             moving: rows(seam, NEAR).any(|y| wrong(y) & !stuck(y) != 0) && !is_stuck,
-            estimated: false,
+            ..Notes::default()
         };
         Some((seam, notes))
     }
 
     fn identical(&self) -> bool {
         (0..self.height).all(|y| self.new_sig.diff(y, self.old_sig, y) == 0)
+    }
+
+    /// Whether most of what can be seen is where it was, so that the scrolling probably did nothing
+    /// and only an animation makes a difference.
+    fn stands_still(&self, expected: usize) -> bool {
+        // Unless something big stays in the middle, with the page moving behind it. Then the expected
+        // distance stands out a little.
+        let vote = self.vote(expected);
+        if let Some(Vote {
+            offset,
+            rival,
+            expected: Some((close, share)),
+            ..
+        }) = vote
+            && offset.abs_diff(close) <= 3
+            && share >= 0.05
+            && share >= 1.5 * rival
+        {
+            return false;
+        }
+        let count = |pieces: u32| pieces.count_ones();
+        let still: u32 = self.fixed_pieces().into_iter().map(count).sum();
+        let edges = self.old_sig.edges.iter().zip(&self.new_sig.edges);
+        let all: u32 = edges.map(|(old, new)| count(old | new)).sum();
+        still * 2 > all
     }
 
     /// Same content apart from something small such as a blinking cursor or a video. The middle
@@ -719,6 +741,9 @@ pub struct Stitcher {
     /// The last content-based match was where the hint said it would be.
     hint_trusted: bool,
     notes: Notes,
+    /// Set after `push_unmatched` until the next real match: the height up to which the output was
+    /// kept, and the rows that were there after it.
+    unproven: Option<(usize, Vec<u8>)>,
 }
 
 impl Stitcher {
@@ -733,6 +758,7 @@ impl Stitcher {
             changed_from: 0,
             hint_trusted: false,
             notes: Notes::default(),
+            unproven: None,
         }
     }
 
@@ -777,7 +803,22 @@ impl Stitcher {
     /// Adds a frame that was captured after scrolling down by about `expected` pixels since the
     /// last frame that was accepted.
     pub fn push(&mut self, frame: impl Into<Rc<Frame>>, expected: usize) -> Step {
+        self.add(frame.into(), expected, false)
+    }
+
+    /// Adds a frame for which `push` found no match, at the expected distance. That is only right if
+    /// the page itself moved as expected, and just what is on it changed. So this refuses unless the
+    /// distance was right before, and what it adds is dropped by `finish` unless a frame after it
+    /// matches again.
+    pub fn push_unmatched(&mut self, frame: impl Into<Rc<Frame>>, expected: usize) -> Step {
         let frame = frame.into();
+        if !self.hint_trusted || expected == 0 || expected + MIN_RUN >= frame.height {
+            return Step::NoMatch;
+        }
+        self.add(frame, expected, true)
+    }
+
+    fn add(&mut self, frame: Rc<Frame>, expected: usize, unmatched: bool) -> Step {
         let usable_width = frame.usable_width(self.scrollbar);
         let sig = Signature::new(&frame, usable_width);
         let Some((prev, prev_sig)) = &self.prev else {
@@ -801,6 +842,8 @@ impl Stitcher {
         }
         let (c, estimated) = match pair.align(expected) {
             Search::Found(c) => (c, false),
+            _ if unmatched && pair.stands_still(expected) => return Step::Unchanged,
+            _ if unmatched => (pair.place(expected, expected), true),
             _ if pair.mostly_identical() => return Step::Unchanged,
             Search::Estimated(c) if self.hint_trusted => (c, true),
             _ => {
@@ -812,6 +855,7 @@ impl Stitcher {
                 let rows = v
                     .offset
                     .min(self.out.len() / (frame.width * 4) - frame.height);
+                self.notes.unmatched |= self.unproven.take().is_some();
                 self.out.truncate(self.out.len() - rows * frame.width * 4);
                 self.changed_from = self.out.len() / (frame.width * 4) - frame.height;
                 self.prev = Some((frame, sig));
@@ -821,6 +865,8 @@ impl Stitcher {
         let Some((seam, notes)) = pair.seam(&c) else {
             return Step::NoMatch;
         };
+        // Everything can look wrong at an unmatched join. It has a note of its own.
+        let notes = if unmatched { Notes::default() } else { notes };
 
         // The output ends with the bottom of the previous frame. Cut it back to the seam, which
         // also removes a sticky footer, and continue with the new frame.
@@ -835,6 +881,11 @@ impl Stitcher {
                 return Step::Full;
             }
         }
+        if !estimated && self.unproven.take().is_some() {
+            self.notes.unmatched = true;
+        } else if unmatched && self.unproven.is_none() {
+            self.unproven = Some((keep, self.out[keep..].to_vec()));
+        }
         self.out.truncate(keep);
         self.changed_from = keep / stride;
         self.out.extend_from_slice(added);
@@ -846,7 +897,7 @@ impl Stitcher {
             // A few pixels do not matter where nothing can be seen, which is when it is used.
             self.hint_trusted = c.offset.abs_diff(expected) <= HINT_SLACK.max(expected / 64);
         }
-        self.notes.estimated |= estimated;
+        self.notes.estimated |= estimated && !unmatched;
         self.notes.fixed_side |= notes.fixed_side;
         self.notes.moving |= notes.moving;
         self.prev = Some((frame, sig));
@@ -862,8 +913,25 @@ impl Stitcher {
         Step::Full
     }
 
+    /// Whether `push_unmatched` added something that no real match has confirmed yet.
+    pub fn is_unproven(&self) -> bool {
+        self.unproven.is_some()
+    }
+
+    /// Drops what `push_unmatched` added since the last real match. Returns whether there was any.
+    pub fn drop_unproven(&mut self) -> bool {
+        let Some((keep, tail)) = self.unproven.take() else {
+            return false;
+        };
+        self.out.truncate(keep);
+        self.out.extend(tail);
+        self.changed_from = 0;
+        true
+    }
+
     /// The finished image, or `None` if no frame was added.
     pub fn finish(mut self) -> Option<Frame> {
+        self.drop_unproven();
         let height = self.height();
         self.out.shrink_to_fit();
         let (prev, _) = self.prev?;
@@ -872,6 +940,138 @@ impl Stitcher {
             height,
             data: self.out,
         })
+    }
+}
+
+/// Whether two pixels are clearly different.
+fn differ(p: &[u8], q: &[u8]) -> bool {
+    (0..3).any(|i| p[i].abs_diff(q[i]) > 10)
+}
+
+/// What changed between two pictures of a view.
+pub struct Change {
+    /// From the first to the last column that changed in more than a few rows, which a counter or a
+    /// small animation does not do.
+    pub columns: Range<usize>,
+    /// Only a box in the middle of something that stands still, such as a video, or a list inside
+    /// the page.
+    pub boxed: bool,
+}
+
+/// `None` if there is no change worth mentioning.
+pub fn change(a: &Frame, b: &Frame) -> Option<Change> {
+    const EACH: usize = 4;
+    let height = a.height;
+    if (a.width, height) != (b.width, b.height) {
+        return None;
+    }
+    let mut counts = vec![0; a.width];
+    let changed: Vec<usize> = (0..height)
+        .step_by(EACH)
+        .filter(|&y| a.row(y) != b.row(y))
+        .collect();
+    for &y in &changed {
+        let pixels = a.row(y).as_chunks::<4>().0.iter();
+        let pixels = pixels.zip(b.row(y).as_chunks::<4>().0);
+        for (count, (p, q)) in counts.iter_mut().zip(pixels) {
+            *count += differ(p, q) as usize;
+        }
+    }
+    let many = |&count: &usize| count * 50 * EACH > height;
+    let columns = counts.iter().position(many)?..counts.iter().rposition(many)? + 1;
+    let part = |f: &Frame, y: usize| f.row(y)[columns.start * 4..columns.end * 4].to_vec();
+    let clearly = |p: &[u8], q: &[u8]| {
+        let mut pixels = p.as_chunks::<4>().0.iter().zip(q.as_chunks::<4>().0);
+        pixels.any(|(p, q)| differ(p, q))
+    };
+    let moved = |y: &&usize| clearly(&part(a, **y), &part(b, **y));
+    let top = *changed.iter().find(moved)?;
+    let bottom = *changed.iter().rfind(moved)?;
+    // Bars at the upper and lower edge of a page stand still as well.
+    let still = (height * 3 / 20..height * 17 / 20)
+        .step_by(EACH)
+        .filter(|y| !(top..=bottom).contains(y))
+        .filter(|&y| clearly(&part(a, y), &part(a, y - EACH)));
+    let boxed = (bottom - top) * 20 < height * 11 && still.count() >= 4;
+    Some(Change { columns, boxed })
+}
+
+/// The columns that scroll, given two pictures of a view before and after some scrolling. `None` if
+/// that is all of them, or if it is not clear. Many apps have lists beside the part that scrolls.
+pub fn scrolling_columns(a: &Frame, b: &Frame, scrollbar: usize) -> Option<Range<usize>> {
+    let (width, height) = (a.width, a.height);
+    let changed = change(a, b)?.columns;
+    let pixel = |f: &Frame, x: usize, y: usize| -> [u8; 3] {
+        let i = (y * width + x) * 4;
+        [f.data[i], f.data[i + 1], f.data[i + 2]]
+    };
+    let moved = |x: usize, y: usize| differ(&pixel(a, x, y), &pixel(b, x, y));
+    // The bars above and below the part that scrolls can go across everything.
+    let in_view = |y: &usize| changed.clone().step_by(3).any(|x| moved(x, *y));
+    let (top, bottom) = ((0..height).find(in_view)?, (0..height).rfind(in_view)?);
+    let rows: Vec<usize> = (top..bottom).step_by(2).collect();
+    // The text that moved has a margin. It ends at a line, at another colour, or halfway to what
+    // stays in place.
+    let edge = |x: usize, next: usize| {
+        let changes = |&&y: &&usize| differ(&pixel(a, x, y), &pixel(a, next, y));
+        rows.iter().filter(changes).count() * 2 > rows.len()
+    };
+    let stays = |x: usize| {
+        let still = |y: &&[usize]| {
+            differ(&pixel(a, x, y[0]), &pixel(a, x, y[1])) && !moved(x, y[0]) && !moved(x, y[1])
+        };
+        let moves = rows.iter().filter(|&&y| moved(x, y)).count();
+        // More than the lines of a bar or two.
+        rows.windows(2).filter(still).count() > moves.max(8)
+    };
+    // The strip at either side can show the edge of the window or a scrollbar.
+    let strip = scrollbar.min(width / 8);
+    let mut start = changed.start;
+    while start > strip && !edge(start - 1, start) {
+        if stays(start - 1) {
+            start = (start + changed.start) / 2;
+            break;
+        }
+        start -= 1;
+    }
+    if start <= strip {
+        start = 0;
+    }
+    let mut end = changed.end;
+    while end < width - strip && !edge(end, end - 1) {
+        if stays(end) {
+            end = (end + changed.end) / 2;
+            break;
+        }
+        end += 1;
+    }
+    if end >= width - strip {
+        end = width;
+    }
+    let left_out = start.max(width - end);
+    (left_out * 12 >= width && (end - start) * 4 >= width).then_some(start..end)
+}
+
+/// Windows have rounded corners, which are see-through in a picture. Continues the page into the ones
+/// at the lower edge with the nearest colour.
+pub fn fill_corners(frame: &mut Frame) {
+    let (width, height) = (frame.width, frame.height);
+    for y in height.saturating_sub(100)..height {
+        let row = &mut frame.data[y * width * 4..][..width * 4];
+        let pixels = row.as_chunks_mut::<4>().0;
+        let solid = |p: &[u8; 4]| p[3] == 255;
+        // Only corners: more than that is see-through for another reason.
+        let limit = (width / 4).min(100);
+        if let Some(first @ 1..) = pixels.iter().position(solid).filter(|&x| x < limit) {
+            let color = pixels[first];
+            pixels[..first].fill(color);
+        }
+        if let Some(last) = pixels.iter().rposition(solid)
+            && width - last < limit
+        {
+            let color = pixels[last];
+            pixels[last + 1..].fill(color);
+        }
     }
 }
 

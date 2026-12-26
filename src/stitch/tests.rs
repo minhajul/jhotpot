@@ -540,3 +540,161 @@ fn settle_check_ignores_noise_but_not_movement() {
     assert_eq!(changed_share(&a, &noisy.view(&p, 100), BAR), 0.0);
     assert!(changed_share(&a, &Scene::default().view(&p, 103), BAR) > 0.02);
 }
+
+/// Two views of a page, with `list` columns at the left that stay in place.
+fn beside_a_list(list: usize) -> [Frame; 2] {
+    let (p, side) = (page(1200, 8), page(VIEW, 9));
+    [0, 280].map(|top| {
+        let mut view = Scene::default().view(&p, top);
+        for y in 0..VIEW {
+            let row = &mut view.data[y * W * 4..][..list * 4];
+            row.copy_from_slice(&side.row(y)[40 * 4..][..list * 4]);
+        }
+        view
+    })
+}
+
+#[test]
+fn finds_the_columns_that_scroll() {
+    let [a, b] = beside_a_list(120);
+    let found = scrolling_columns(&a, &b, BAR).unwrap();
+    assert_eq!(found.end, W);
+    assert!((118..=135).contains(&found.start), "{found:?}");
+    // Everything moves, or nothing does.
+    let [a, b] = beside_a_list(0);
+    assert_eq!(scrolling_columns(&a, &b, BAR), None);
+    assert_eq!(scrolling_columns(&a, &a, BAR), None);
+}
+
+#[test]
+fn text_with_wide_margins_keeps_them() {
+    let mut p = blank(1200);
+    let mut rng = Rng(77);
+    for line in 0..60 {
+        // Some lines are much longer than most.
+        let end = if line % 13 == 0 { 400 } else { 260 };
+        text_line(&mut p, &mut rng, 160, end, line * 20);
+    }
+    let mut views = [0, 280].map(|top| Scene::default().view(&p, top));
+    assert_eq!(scrolling_columns(&views[0], &views[1], BAR), None);
+    // A line below a toolbar is not a list.
+    for view in &mut views {
+        fill(view, 0, 0, W, 1, [200; 3]);
+    }
+    assert_eq!(scrolling_columns(&views[0], &views[1], BAR), None);
+}
+
+#[test]
+fn a_box_that_scrolls_is_not_the_page() {
+    let (p, inner) = (page(1200, 3), page(1200, 4));
+    let with_box = |scrolled: usize| {
+        let mut view = Scene::default().view(&p, 0);
+        let part = Scene::default().view(&inner, scrolled);
+        for y in 150..290 {
+            view.data[(y * W + 90) * 4..][..300 * 4]
+                .copy_from_slice(&part.row(y)[90 * 4..][..300 * 4]);
+        }
+        view
+    };
+    let found = change(&with_box(0), &with_box(60)).unwrap();
+    assert!(found.boxed);
+    assert!(found.columns.start >= 90 && found.columns.end <= 390);
+    // The page itself, also with bars above and below it.
+    let bars = Scene {
+        header: Some(page(50, 20)),
+        footer: Some(page(40, 21)),
+        ..Default::default()
+    };
+    for scene in [Scene::default(), bars] {
+        let found = change(&scene.view(&p, 0), &scene.view(&p, 280)).unwrap();
+        assert!(!found.boxed && found.columns.len() > W * 3 / 4);
+    }
+    assert!(change(&with_box(0), &with_box(0)).is_none());
+}
+
+/// A view where nothing is as it should be.
+fn chaos(seed: u64) -> Frame {
+    let mut frame = blank(VIEW);
+    let mut rng = Rng(seed);
+    for pixels in frame.data.as_chunks_mut::<32>().0 {
+        let value = rng.next(256) as u8;
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel[..3].fill(value);
+        }
+    }
+    frame
+}
+
+#[test]
+fn joins_by_distance_only_until_something_matches() {
+    let p = page(3000, 5);
+    let scene = Scene::default();
+    let at = |top: usize| scene.view(&p, top);
+    let mut s = Stitcher::new(BAR, 40_000);
+    s.push(at(0), 0);
+    // It is not known yet whether scrolling goes as far as it should.
+    assert_eq!(s.push_unmatched(chaos(1), 280), Step::NoMatch);
+    assert_eq!(s.push(at(280), 280), Step::Appended(280));
+    let good = s.pixels().to_vec();
+    for seed in [2, 3] {
+        assert_eq!(s.push(chaos(seed), 280), Step::NoMatch);
+        assert_eq!(s.push_unmatched(chaos(seed), 280), Step::Appended(280));
+    }
+    assert!(s.is_unproven() && !s.notes().unmatched);
+    assert_eq!(s.height(), 840 + VIEW);
+    // Nothing came after it that shows that the page went on.
+    assert!(s.drop_unproven() && !s.is_unproven());
+    assert_eq!(s.pixels(), good);
+
+    let mut s = Stitcher::new(BAR, 40_000);
+    s.push(at(0), 0);
+    s.push(at(280), 280);
+    // Half of the next view does not match, and then the page is as before.
+    let mut half = at(560);
+    let other = chaos(4);
+    half.data[..VIEW / 2 * W * 4].copy_from_slice(&other.data[..VIEW / 2 * W * 4]);
+    assert!(matches!(s.push_unmatched(half, 280), Step::Appended(280)));
+    assert_eq!(s.push(at(640), 80), Step::Appended(80));
+    assert!(!s.is_unproven() && s.notes().unmatched);
+    assert_eq!(s.finish().unwrap().height, 640 + VIEW);
+}
+
+#[test]
+fn an_animation_alone_does_not_make_the_page_longer() {
+    let p = page(1200, 6);
+    let still = |seed: u64| {
+        let mut view = Scene::default().view(&p, 280);
+        let noise = chaos(seed);
+        for y in 200..270 {
+            view.data[(y * W + 60) * 4..][..150 * 4]
+                .copy_from_slice(&noise.row(y)[60 * 4..][..150 * 4]);
+        }
+        view
+    };
+    let mut s = Stitcher::new(BAR, 40_000);
+    s.push(Scene::default().view(&p, 0), 0);
+    assert_eq!(s.push(still(1), 280), Step::Appended(280));
+    let height = s.height();
+    assert_eq!(s.push_unmatched(still(2), 280), Step::Unchanged);
+    assert_eq!(s.height(), height);
+}
+
+#[test]
+fn rounded_corners_are_filled_with_the_page() {
+    let mut frame = blank(VIEW);
+    fill(&mut frame, 0, 0, W, VIEW, [200, 180, 160]);
+    let whole = frame.data.clone();
+    for (y, cut) in [(VIEW - 1, 12), (VIEW - 2, 7), (VIEW - 5, 1)] {
+        for x in (0..cut).chain(W - cut..W) {
+            frame.data[(y * W + x) * 4..][..4].fill(0);
+        }
+    }
+    fill_corners(&mut frame);
+    assert_eq!(frame.data, whole);
+    // Something else that is see-through stays so.
+    let mut glass = blank(VIEW);
+    glass.data[..].fill(0);
+    let before = glass.data.clone();
+    fill_corners(&mut glass);
+    assert_eq!(glass.data, before);
+}
