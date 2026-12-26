@@ -15,7 +15,7 @@ and selections too.
 - **Copy the text.** Drag over it in a picture, and paste it as text.
 - **All your captures in one window.** Go through what you saved, and draw on it later. They stay
   ordinary files in your own folders.
-- **Small and private.** About 0.7 MB, practically no CPU when idle, and it never uses the network.
+- **Small and private.** About 0.8 MB, practically no CPU when idle, and it never uses the network.
 
 [Install](#install) · [Capture](#capture) · [Captures](#captures) · [Draw and crop](#draw-and-crop) ·
 [Settings](#settings) · [Permissions](#permissions) · [Limitations](#limitations)
