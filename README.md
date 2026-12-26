@@ -162,16 +162,6 @@ but not yet with many other apps and browsers. If a page comes out wrong, please
 - Texts that you draw have a single line.
 - Colours are converted to sRGB.
 
-## How it joins pages
-
-1. It finds the part that scrolls and goes to the top.
-2. It takes a picture, scrolls by about 70% of the visible height, and waits for the page to settle.
-3. It cuts both pictures into thousands of small pieces and counts how far each one moved. Menus that
-   stay in place and animations do not agree with the rest, so the real distance stands out. The
-   distance it asked for only decides when two answers are equally good.
-4. It joins the two where nothing is fixed or moving. Without a clear answer, it goes back up for a
-   larger overlap, twice if needed, then stops.
-
 ## Development
 
 ```sh
