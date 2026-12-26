@@ -42,6 +42,7 @@ jobs:
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           released=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name')
+          echo "current=$version" >> "$GITHUB_OUTPUT"
           if grep -qxF "v$version" <<< "$released"; then
             echo "$version is released already."
           else
@@ -87,5 +88,30 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.new }}
         run: |
-          gh release create "$TAG" dist/Jhotpot.dmg --repo "$GITHUB_REPOSITORY" \
+          gh release create "$TAG" dist/Jhotpot.dmg dist/Jhotpot.tar.gz --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --title "Jhotpot ${TAG#v}" --generate-notes
+
+      # Compares instead of only looking at new versions, so it can be run again if it failed.
+      - name: Update Homebrew
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.current }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::There is no HOMEBREW_TAP_GITHUB_TOKEN, so Homebrew keeps the old version."
+            exit 0
+          fi
+          digest=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" \
+            --jq '.assets[] | select(.name == "Jhotpot.tar.gz") | .digest')
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          sed -e "s/VERSION/$VERSION/" -e "s/CHECKSUM/${digest#sha256:}/" homebrew.rb > jhotpot.rb
+          file=repos/$GITHUB_REPOSITORY_OWNER/homebrew-tap/contents/Formula/jhotpot.rb
+          # Needed to replace a file, and empty the first time.
+          old=$(gh api "$file" --jq .sha 2> error.txt) || { grep -q "HTTP 404" error.txt; old=; }
+          if [ "$old" = "$(git hash-object jhotpot.rb)" ]; then
+            echo "Homebrew has $VERSION already."
+            exit 0
+          fi
+          gh api --method PUT "$file" -f message="Update jhotpot to $VERSION" \
+            -f content="$(base64 -i jhotpot.rb)" ${old:+-f sha="$old"} --jq .commit.html_url
