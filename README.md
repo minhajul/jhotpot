@@ -141,16 +141,18 @@ macOS asks before an app may see or scroll other apps. The top of the settings s
 
 ## Limitations
 
-Joining pages is tested with generated images and with pages of about 15 well-known websites in Chrome,
-but not yet with many other apps and browsers. If a page comes out wrong, please
+Joining pages is tested with generated images, and with pages of about 20 well-known websites in the
+engines of Chrome and Safari, but not yet with many other apps. If a page comes out wrong, please
 [report it](https://github.com/minhajul/jhotpot/issues).
 
 - Chrome and similar browsers take a few seconds to say where the page is, the first time in a while.
   The menu bar icon is an hourglass until then.
-- Pages that change size or shape while you scroll, as some product pages do, can end early. The
-  preview tells you.
+- Where a page changes while you scroll, as some product pages do, there may be nothing to match. Such
+  parts are joined by the scroll distance, and the preview tells you to check them. If nothing matches
+  after that either, the picture ends early.
 - What moves by itself, such as a video, may not fit exactly where two pictures were joined.
-- A sidebar that stays in place while the page scrolls is repeated or cut.
+- On websites, a sidebar that stays in place while the page scrolls is repeated or cut. In other apps,
+  such as chats, lists beside the part that scrolls are left out.
 - In long blank or repeating parts, the height is an estimate. In rare cases, identical rows can be
   joined at the wrong one without a warning.
 - Scrolling is vertical only and stops at 40,000 pixels. A picture that tall can briefly use over 1 GB

@@ -310,7 +310,8 @@ pub fn crop_for(camera: &Camera, window: &Window, area: CGRect) -> Result<PixelR
 }
 
 /// Captures the scrollable `area` of `window`, which must be inside it, from top to bottom until
-/// `stop` is set. `found` means that Jhotpot found the area, and not the user. Returns `None` if stopped before anything was captured.
+/// `stop` is set. `found` means that Jhotpot found the area, and not the user. Returns `None` if
+/// stopped before anything was captured.
 ///
 /// Scrolling pauses while the user has the pointer on the progress `panel`: the pointer is borrowed
 /// for a moment on every scroll, and a click on Stop would miss.
@@ -594,9 +595,8 @@ fn join_page(
     let notes = stitcher.notes();
     let mut messages: Vec<&str> = problem.into_iter().collect();
     if notes.unmatched {
-        messages.push(
-            "Parts of the page changed while it scrolled. They were joined by distance, so check them.",
-        );
+        messages
+            .push("Parts of the page changed while it scrolled, so check how they were joined.");
     }
     if stopped() {
         messages.push("Stopped before the end of the page.");
