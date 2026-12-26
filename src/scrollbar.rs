@@ -113,7 +113,7 @@ fn is_shade(plain: [u8; 3], color: [u8; 3]) -> bool {
     let fits = |over: f64| {
         let part = |c: usize| {
             let (from, to) = (plain[c] as f64, color[c] as f64);
-            ((from - over).abs() > 24.0).then(|| (to - from) / (over - from))
+            ((from - over).abs() > 24.0).then_some((to - from) / (over - from))
         };
         let parts: Vec<f64> = (0..3).filter_map(part).collect();
         let (low, high) = parts
