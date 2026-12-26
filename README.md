@@ -41,6 +41,17 @@ settings open to help you with the [permissions](#permissions).
 
 Jhotpot does not look for updates by itself. To update, quit it, download it again and replace the app.
 
+### With Homebrew
+
+```sh
+brew install minhajul/tap/jhotpot
+jhotpot
+```
+
+The second line opens the app. macOS does not stop it, because it only checks apps that are marked as
+downloads, and Homebrew does not mark this one. To update, quit Jhotpot, run `brew upgrade jhotpot`, and
+open it again.
+
 ### Build it yourself
 
 macOS does not stop an app that you built on your own Mac. You need [Rust](https://rustup.rs) and
@@ -221,8 +232,8 @@ cargo fmt --check
 ```
 
 **To release a version,** change `version` in `Cargo.toml`, run `cargo build` to update `Cargo.lock`, and
-merge that into `main`. GitHub then tests it, builds it with `dmg.sh`, and adds it to the
-[releases](https://github.com/minhajul/jhotpot/releases). A merge with the same version releases nothing.
+merge that into `main`. GitHub then tests it, builds it with `dmg.sh`, adds it to the
+[releases](https://github.com/minhajul/jhotpot/releases), and updates Homebrew. A merge with the same version releases nothing.
 
 Jhotpot is written in Rust on Apple's own frameworks, without a web view or GUI toolkit. The app icon
 comes from `assets/icon.svg`; run `assets/make-icon.sh` after changing it.
