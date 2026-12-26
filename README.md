@@ -139,6 +139,9 @@ something may be wrong with it, the preview opens anyway.
 **To change a shortcut,** click it at the bottom of the settings and press the new keys. Delete turns it
 off, Esc keeps the old one. Jhotpot refuses keys that macOS uses or that apps need, such as Cmd+C.
 
+**About Jhotpot** in the menu shows the version, and has links to the
+[privacy policy](https://jhotpot-app.vercel.app/privacy) and to where you can report a problem.
+
 ## Permissions
 
 macOS asks before an app may see or scroll other apps. The top of **Settings…** shows what is

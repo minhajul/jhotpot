@@ -3,6 +3,7 @@
 //! The main thread owns all AppKit objects and the `App` state below. Captures and exports run on
 //! worker threads and report back with `on_main`.
 
+mod about;
 mod access;
 mod capture;
 mod crop;
@@ -154,6 +155,12 @@ define_class!(
             forget_shown_windows();
         }
 
+        #[unsafe(method(showAbout:))]
+        fn show_about(&self, _: Option<&AnyObject>) {
+            about::show(self.mtm());
+            forget_shown_windows();
+        }
+
         #[unsafe(method(stopCapture:))]
         fn stop_capture(&self, _: Option<&AnyObject>) {
             cancel(self.mtm());
@@ -205,6 +212,13 @@ fn set_up(mtm: MainThreadMarker, delegate: &Delegate) {
     settings.setImage(Some(&look::symbol("gearshape", "")));
     menu.addItem(&settings);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
+    menu.addItem(&own_item(
+        mtm,
+        delegate,
+        "About Jhotpot",
+        sel!(showAbout:),
+        "",
+    ));
     menu.addItem(&menu_item(mtm, "Quit Jhotpot", sel!(terminate:), "q"));
 
     let status_item = NSStatusBar::systemStatusBar().statusItemWithLength(NSSquareStatusItemLength);
@@ -469,6 +483,7 @@ fn scroll_page(mtm: MainThreadMarker, window: Window, area: CGRect) {
 fn begin() {
     let mut hidden: Vec<_> = preview::window().into_iter().collect();
     hidden.extend(settings::window());
+    hidden.extend(about::window());
     hidden.retain(|window| window.isVisible());
     for window in &hidden {
         window.orderOut(None);
