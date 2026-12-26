@@ -217,6 +217,8 @@ const NO_PICTURE: &str = "Stopped early: macOS did not deliver the next picture.
 const NO_MATCH: &str = "Stopped early: the next part could not be matched reliably. \
                         What is shown is correct.";
 
+const NOT_THE_PAGE: &str = "Stopped early: something else scrolled instead of the page.";
+
 const NORMAL: Pace = Pace::new(300, 0, 500, 1500);
 const SLOW: Pace = Pace::new(1500, 700, 3000, 6000);
 
@@ -448,8 +450,10 @@ fn join_page(
     let mut problem = None;
     let mut moved = false;
     let mut unchanged = 0;
-    // How much of the width moves with the page.
-    let mut page_width = 0;
+    // The middle of the columns that moved with the page last.
+    let mut page_middle = None;
+    // How often something else took the scrolling since the page moved last.
+    let mut others = 0;
     let mut bounces = 0;
     // Views in a row that were joined without a match.
     let mut unmatched = 0;
@@ -494,14 +498,20 @@ fn join_page(
             break;
         };
         let changed = change(&view, &next);
-        let width = changed.as_ref().map_or(0, |change| change.columns.len());
         view = next;
         if stopped() {
             break;
         }
-        // Scrolling can move something else: a box in the page, or a list beside it.
-        let boxed = changed.is_some_and(|change| change.boxed);
-        let mut step = if boxed || aim > 0 && width * 2 < page_width {
+        // Scrolling can move something else: a box in the page, or a list beside it, which does not
+        // reach the middle of what moved before.
+        let columns = changed.as_ref().map(|change| change.columns.clone());
+        let something_else = changed.is_some_and(|change| {
+            change.boxed || aim > 0 && page_middle.is_some_and(|x| !change.columns.contains(&x))
+        });
+        // Otherwise it moves by itself, such as a video.
+        let pointer = (view.width as f64 * AIMS[aim]) as usize;
+        let took_it = something_else && columns.as_ref().is_some_and(|c| c.contains(&pointer));
+        let mut step = if something_else {
             Step::Unchanged
         } else {
             stitcher.push(Rc::clone(&view), expected)
@@ -555,19 +565,28 @@ fn join_page(
         match step {
             Step::Started | Step::Appended(_) => {
                 moved = true;
-                unchanged = 0;
-                page_width = page_width.max(width);
+                (unchanged, others) = (0, 0);
+                page_middle = columns.map(|c| (c.start + c.end) / 2).or(page_middle);
             }
             Step::Unchanged => {
                 // The end, unless the scrolling went to something else under the pointer, such as a
                 // list inside the page. So try the other places as well. This also gives content
                 // time that only loads at the bottom.
                 unchanged += 1;
+                others += took_it as usize;
                 aim = (aim + 1) % AIMS.len();
                 // A blank view looks the same while it moves.
-                done = unchanged >= if stitcher.is_blank() { 5 } else { AIMS.len() };
-                // Something moves, so it only may be the end.
-                if done && unmatched > 0 {
+                let enough = match () {
+                    _ if stitcher.is_blank() => 5,
+                    // The page did not get a chance yet. A box in it lets go when it is at its end.
+                    _ if others == unchanged => 3 * AIMS.len(),
+                    _ => AIMS.len(),
+                };
+                done = unchanged >= enough;
+                if done && others == unchanged {
+                    problem = Some(NOT_THE_PAGE);
+                } else if done && unmatched > 0 {
+                    // Something moves, so it only may be the end.
                     problem = Some(NO_MATCH);
                 }
             }

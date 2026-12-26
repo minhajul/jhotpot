@@ -63,6 +63,7 @@ struct FakeView {
     accuracy: f64,
     /// Places where scrolling does nothing.
     dead_aims: usize,
+    only_first_aim: bool,
     header: usize,
     footer: usize,
     /// Rows that appear once the end is reached, a few pictures later.
@@ -88,6 +89,11 @@ struct FakeView {
     list: usize,
     list_top: usize,
     list_scrolls: bool,
+    /// Rows of the page with a box in the middle. It takes the scrolling at the first aim for as
+    /// long as it is in the middle and has something left, or plays by itself.
+    inner: Range<usize>,
+    inner_left: usize,
+    inner_plays: bool,
     /// The columns that are shown, if the capture may choose them.
     columns: Option<Range<usize>>,
 }
@@ -101,6 +107,7 @@ impl FakeView {
             speed: usize::MAX,
             accuracy: 1.0,
             dead_aims: 0,
+            only_first_aim: false,
             header: 0,
             footer: 0,
             more: Vec::new(),
@@ -119,6 +126,9 @@ impl FakeView {
             list: 0,
             list_top: 0,
             list_scrolls: false,
+            inner: 0..0,
+            inner_left: 0,
+            inner_plays: false,
             columns: None,
         }
     }
@@ -195,6 +205,21 @@ impl View for Stoppable<'_> {
                 fill(&mut data, x, y - v.top, 8, 1, (state >> 33) as u8);
             }
         }
+        let part = if v.inner_plays {
+            v.pictures * 23 % VIEW
+        } else {
+            v.inner_left * 60
+        };
+        let other = page(VIEW * 4);
+        for y in v
+            .inner
+            .clone()
+            .filter(|y| (v.top..v.top + VIEW).contains(y))
+        {
+            let from = ((part + y - v.inner.start) * W + 120) * 4;
+            data[((y - v.top) * W + 120) * 4..][..160 * 4]
+                .copy_from_slice(&other[from..from + 160 * 4]);
+        }
         if v.list > 0 {
             let list = page(VIEW * 4);
             for y in 0..VIEW {
@@ -226,7 +251,11 @@ impl View for Stoppable<'_> {
         if v.scrolls >= v.stops_after {
             self.stop.store(true, Ordering::Relaxed);
         }
-        if aim < v.dead_aims {
+        if aim < v.dead_aims || v.only_first_aim && aim > 0 {
+            return;
+        }
+        if aim == 0 && v.inner_left > 0 && v.inner.contains(&(v.top + VIEW / 2)) {
+            v.inner_left -= 1;
             return;
         }
         if v.list_scrolls && aim == AIMS.len() - 1 {
@@ -493,4 +522,45 @@ fn a_page_without_a_list_keeps_its_width() {
         view.columns
     );
     assert_shows(&frame, &all, 0..1200);
+}
+
+/// A page with a header over the whole width, and then a narrow column of text.
+fn narrow_page(height: usize) -> Vec<u8> {
+    let mut data = page(height);
+    for (x, width) in [(0, 130), (270, W - 270)] {
+        fill(&mut data, x, 420, width, height - 420, 255);
+    }
+    data
+}
+
+#[test]
+fn text_that_is_narrower_than_the_header_is_still_the_page() {
+    let all = narrow_page(2600);
+    let mut view = FakeView::new(all.clone());
+    // The box makes it try the other places.
+    (view.inner, view.inner_left) = (960..1050, 4);
+    let (frame, note) = view.run();
+    assert_eq!(frame.height, 2600, "{note}");
+    assert_shows(&frame, &all, 0..950);
+    assert_shows(&frame, &all, 1060..2600);
+}
+
+#[test]
+fn says_so_if_a_box_keeps_the_page_from_scrolling() {
+    let mut view = FakeView::new(page(2000));
+    (view.inner, view.inner_left) = (540..630, 15);
+    // Nothing happens at the other places.
+    view.only_first_aim = true;
+    let (frame, note) = view.run();
+    assert!(frame.height < 2000);
+    assert!(note.contains("Stopped early"), "{note}");
+}
+
+#[test]
+fn a_video_at_the_end_does_not_matter() {
+    let mut view = FakeView::new(page(1500));
+    (view.inner, view.inner_plays) = (1330..1410, true);
+    let (frame, note) = view.run();
+    assert_eq!(frame.height, 1500, "{note}");
+    assert!(!note.contains("Stopped"), "{note}");
 }
