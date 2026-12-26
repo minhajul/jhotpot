@@ -193,10 +193,6 @@ fn set_up(mtm: MainThreadMarker, delegate: &Delegate) {
     let line = NSMenuItem::separatorItem(mtm);
     menu.addItem(&warning);
     menu.addItem(&line);
-    menu.addItem(&NSMenuItem::sectionHeaderWithTitle(
-        ns_string!("Capture"),
-        mtm,
-    ));
     let items = ACTIONS.map(|action| {
         let item = own_item(mtm, delegate, action.name, sel!(capture:), "");
         item.setTag(action.id as isize);
