@@ -2,10 +2,13 @@
 # unless that version was released before. So: change the version to release, or leave it.
 name: Release
 
+# Changes to only these files are skipped, because they are not part of the app.
 on:
   pull_request:
+    paths-ignore: ['**.md', LICENSE]
   push:
     branches: [main]
+    paths-ignore: ['**.md', LICENSE]
 
 permissions:
   contents: read
